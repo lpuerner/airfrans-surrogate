@@ -1,0 +1,10 @@
+# Data: raw CFD data (15 GB) and processed data (3 GB). Download from the AirfRANS source.
+data/
+# Paper system (CLAUDE.md rule 10).
+References/
+# Training output: checkpoints and logs. Keep the metrics and the figures.
+*.pt
+*.log
+# Local Claude Code settings.
+.claude/settings.local.json
+__pycache__/

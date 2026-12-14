@@ -1,0 +1,7 @@
+{
+ "run": "mlp_test20",
+ "epochs": 20,
+ "nodes": 32000,
+ "lr": 0.001,
+ "seed": 0
+}
