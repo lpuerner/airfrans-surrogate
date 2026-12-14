@@ -5,6 +5,8 @@ References/
 # Training output: checkpoints and logs. Keep the metrics and the figures.
 *.pt
 *.log
-# Local Claude Code settings.
-.claude/settings.local.json
 __pycache__/
+
+# Claude Code files (local only).
+.claude/
+CLAUDE.md
