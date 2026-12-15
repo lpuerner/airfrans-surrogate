@@ -1,0 +1,10 @@
+{
+ "run": "mlp_bn_std_20_seed1",
+ "task": "scarce",
+ "norm": "batch",
+ "scale": "std",
+ "epochs": 20,
+ "nodes": 32000,
+ "lr": 0.001,
+ "seed": 1
+}

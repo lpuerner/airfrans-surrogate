@@ -27,6 +27,12 @@ def uinf(name):
     return np.array([p["U"] * np.cos(a), p["U"] * np.sin(a)], dtype=np.float32)
 
 
+def target_scale(name, scale):
+    """Return the divisors of ux, uy, p, nut: 1 for "std", and U, U, U^2, U (U = inlet speed of the case) for "uinf"."""
+    u = case_params(name)["U"]
+    return np.array([u, u, u * u, u] if scale == "uinf" else [1, 1, 1, 1], np.float32)
+
+
 def crop_mask(xy):
     """Return True for the nodes inside the crop box."""
     return (xy[:, 0] >= BOX[0]) & (xy[:, 0] <= BOX[1]) & (xy[:, 1] >= BOX[2]) & (xy[:, 1] <= BOX[3])

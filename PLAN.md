@@ -19,13 +19,19 @@ Limits:
    - License: ODbL
    - 2D RANS (k-ω SST) around NACA airfoils. The input parameters are the shape, Re (2 to 6 million) and the angle of attack (−5° to 15°).
 4. **The user downloads the data set** (`Dataset.zip`).
-5. **Split by case (seed 0), `src/make_splits.py`:**
-   - training set: 160 cases, validation set: 40 cases. Both come from `scarce_train`, stratified by NACA family, AoA and U∞.
-   - test set: 200 cases (`full_test`, official). Use it only for the final result.
+5. **Data sets (`src/make_splits.py`, seed 0):** the training sets and the test sets are the official sets of the paper.
+   - `scarce`: 200 training, 200 validation and 200 test cases. The validation set comes from the 600 cases of `full_train` that `scarce_train` does not use.
+   - `reynolds`: training with Re 3 to 5 million (504 cases), test with Re 2 to 3 and 5 to 6 million (496 cases). No validation set.
+   - `aoa`: training with AoA −2.5° to 12.5° (804 cases), test with AoA −5° to −2.5° and 12.5° to 15° (196 cases). No validation set.
+   - Use the test sets only for the final result.
 6. **Full parameter range.** Do not narrow the shapes, Re or AoA for the first models.
-7. **First surrogate model: pointwise MLP** (paper layout, 20,004 parameters), with **layer norm instead of batch norm** (see results).
+7. **First surrogate model: pointwise MLP**, same layout as the public code of the authors (19,988 parameters).
+   Batch norm uses the statistics of the case (`track_running_stats=False`), also in the evaluation.
 8. **Training setup:** 32k random nodes per case and step, one case per step, loss = MSE volume + MSE surface,
-   AdamW with one-cycle LR (max 1e-3), seed 0. The main run is done at night (up to 10 h).
+   Adam with one-cycle LR (max 1e-3), seed 0.
+9. **Crop:** [−2, 4] × [−1.5, 1.5] m. The raw files have this crop already (whole cells). The exact box removes about 0.8 % of the nodes.
+10. **Long training runs on Google Colab** (`notebooks/colab_train.ipynb`). The code comes from GitHub, the data and the run folders are in Google Drive.
+    The analysis runs on the PC.
 
 ## Checked facts about AirfRANS
 Source: the table of contents of `Dataset.zip`, read with HTTP range requests.
@@ -67,11 +73,33 @@ Source: the table of contents of `Dataset.zip`, read with HTTP range requests.
 | νt | 0.206 | 0.062 |
 | p on the surface | 1.16 | 0.121 |
 
+The results above use the old split (160 training and 40 validation cases).
+
+- Night run `mlp_main` (old split, layer norm, 1300 epochs, 504 min): best val loss 0.396 at epoch 908. After about epoch 1080, the val loss increased to about 1.0.
+  Validation set (40 cases), normalized MSE: ux 0.157, uy 0.146, p 0.294, νt 0.141, p on the surface 0.882. A few cases with a high AoA make most of the error.
+- New processed data: 1000 cases, 7.5 GB. Re and AoA of the `scarce` sets are even (KS test against a uniform distribution, all p > 0.26).
+- Normalization experiment: 20 epochs, seed 0, `scarce` validation set (200 cases), all nodes, normalized MSE in the standard scale.
+  "U∞ scale" = divide u and νt by U∞ and p by U∞², then normalize with mean and standard deviation. Use `train.py --scale uinf`.
+
+| Norm layer | Targets | ux | uy | p | νt | p on the surface |
+|---|---|---|---|---|---|---|
+| layer | standard | 0.308 | 0.243 | 0.694 | 0.337 | 2.10 |
+| batch | standard (paper) | 0.297 | 0.225 | 0.586 | 0.364 | 1.33 |
+| layer | U∞ scale | 0.302 | 0.236 | 0.643 | 0.319 | 1.79 |
+| batch | U∞ scale | 0.234 | 0.221 | 0.314 | 0.313 | 0.56 |
+
+  These values are for seed 0. Batch norm with the standard scale and seed 1 gives 0.445 for p and 1.03 for p on the surface (validation set).
+  Thus the variation between seeds is large for p.
+- Colab test `mlp_bn_test20` (batch norm, standard scale, 20 epochs, seed 0): 2.1 s per epoch on the GPU, 36 s on the PC.
+  Validation set (200 cases): ux 0.293, uy 0.226, p 0.547, νt 0.358, p on the surface 1.44. This agrees with the PC.
+
 ## Next steps
-1. Main run at night: `python src/train.py --run mlp_main --epochs 1300`, then `python src/evaluate.py --run mlp_main`.
-2. Compare the validation result with the paper. Check if layer norm gives the same accuracy as batch norm: unknown.
-3. Later: CL and CD from the surface, then more complex models (PointNet, GraphSAGE, Graph U-Net).
-4. Use the test set only for the final result of each model.
+1. Long runs on Colab, 1600 epochs each (about 1 h per run): `mlp_bn_std_1600` (setup of the paper) and `mlp_bn_uinf_1600` (U∞ scale).
+2. Compare both runs on the validation set. Select the model with the validation set only.
+3. Calculate the final metrics on the test set one time. Only these values are directly comparable with the paper.
+4. Tasks `reynolds` and `aoa`.
+5. Later: CL and CD from the surface, then more complex models (PointNet, GraphSAGE, Graph U-Net).
+6. Use the test set only for the final result of each model.
 
 ## Open options for data reduction (not done)
 - Crop the domain more, weighted sampling (more nodes near the wall), fewer cases (50 / 100).

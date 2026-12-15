@@ -1,14 +1,14 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--scale std] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
-The tasks reynolds and aoa have no validation set. Then the val loss is nan and the script writes only last.pt.
+The tasks reynolds and aoa have no validation set. Then the val loss is nan and the script does not write best.pt.
+CAUTION: The losses of runs with a different --scale are not comparable. Compare the metrics of evaluate.py.
 """
 import argparse
 import json
-import shutil
 import time
 from pathlib import Path
 
@@ -16,17 +16,28 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data import PROCESSED, TASKS, load_case, load_splits, load_stats
+from data import PROCESSED, TASKS, load_case, load_splits, load_stats, target_scale
 from model import PointwiseMLP
 
 
-def load_normalized(names, st, dev):
+def scaled_stats(names, scale):
+    """Mean and standard deviation of the scaled targets over all nodes of the training set (float64 sums)."""
+    n, s1, s2 = 0, 0.0, 0.0
+    for c in names:
+        y = load_case(c)[1].astype(np.float64) / target_scale(c, scale)
+        n, s1, s2 = n + len(y), s1 + y.sum(0), s2 + (y ** 2).sum(0)
+    mean = s1 / n
+    return {"mean_scaled": mean.tolist(), "std_scaled": np.sqrt(s2 / n - mean ** 2).tolist()}
+
+
+def load_normalized(names, st, dev, scale):
     """Load the cases and normalize them with the statistics of the training set."""
+    mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
     out = []
     for c in names:
         x, y, s = load_case(c)
         x = (x - st["mean_in"]) / st["std_in"]
-        y = (y - st["mean_out"]) / st["std_out"]
+        y = (y / target_scale(c, scale) - mean) / std
         out.append(tuple(torch.from_numpy(v).to(dev) for v in (x.astype(np.float32), y.astype(np.float32), s)))
     return out
 
@@ -44,6 +55,8 @@ def main():
     ap.add_argument("--run", required=True)
     ap.add_argument("--task", default="scarce", choices=TASKS)
     ap.add_argument("--norm", default="batch", choices=["batch", "layer"])
+    ap.add_argument("--scale", default="std", choices=["std", "uinf"],
+                    help="uinf: divide u and nut by U and p by U^2 of the case before the normalization")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--nodes", type=int, default=32000, help="random nodes per case and step")
     ap.add_argument("--lr", type=float, default=1e-3, help="maximum learning rate of the one-cycle schedule")
@@ -52,23 +65,26 @@ def main():
     ap.add_argument("--resume", action="store_true", help="continue from checkpoint.pt if it exists (saved every 10 epochs)")
     a = ap.parse_args()
 
+    t0 = time.time()
+    splits = load_splits(a.task)
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     out = Path(a.out) / a.run
     out.mkdir(parents=True, exist_ok=True)
     config = {k: v for k, v in vars(a).items() if k not in ("out", "resume")}
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
-        if ckpt["config"] != config:
+        if {"scale": "std", **ckpt["config"]} != config:  # Old checkpoints have no scale.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
-        shutil.copy(PROCESSED / f"stats_{a.task}.json", out / "stats.json")  # The evaluation must use the same statistics.
+        stats = json.loads((PROCESSED / f"stats_{a.task}.json").read_text())
+        if a.scale == "uinf":
+            stats.update(scaled_stats(splits["train"], a.scale))
+        (out / "stats.json").write_text(json.dumps(stats, indent=1))  # The evaluation must use the same statistics.
 
     st = load_stats(out / "stats.json")
-    splits = load_splits(a.task)
-    t0 = time.time()
-    train = load_normalized(splits["train"], st, dev)
-    val = load_normalized(splits["val"], st, dev)
+    train = load_normalized(splits["train"], st, dev, a.scale)
+    val = load_normalized(splits["val"], st, dev, a.scale)
 
     gen = torch.Generator(dev)
 

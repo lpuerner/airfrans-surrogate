@@ -1,0 +1,9 @@
+{
+ "run": "mlp_bn_test20",
+ "task": "scarce",
+ "norm": "batch",
+ "epochs": 20,
+ "nodes": 32000,
+ "lr": 0.001,
+ "seed": 0
+}
