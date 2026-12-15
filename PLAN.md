@@ -88,14 +88,63 @@ The results above use the old split (160 training and 40 validation cases).
 | layer | U∞ scale | 0.302 | 0.236 | 0.643 | 0.319 | 1.79 |
 | batch | U∞ scale | 0.234 | 0.221 | 0.314 | 0.313 | 0.56 |
 
-  These values are for seed 0. Batch norm with the standard scale and seed 1 gives 0.445 for p and 1.03 for p on the surface (validation set).
-  Thus the variation between seeds is large for p.
+  These values are for seed 0. Seed 1 with batch norm (validation set, 200 cases):
+  - standard scale: ux 0.306, uy 0.229, p 0.445, νt 0.367, p on the surface 1.03
+  - U∞ scale: ux 0.219, uy 0.182, p 0.248, νt 0.331, p on the surface 0.504
+
+  The U∞ scale is better for all fields with both seeds. The variation between seeds is large for p.
 - Colab test `mlp_bn_test20` (batch norm, standard scale, 20 epochs, seed 0): 2.1 s per epoch on the GPU, 36 s on the PC.
   Validation set (200 cases): ux 0.293, uy 0.226, p 0.547, νt 0.358, p on the surface 1.44. This agrees with the PC.
 
+- Long runs on Colab (batch norm, 1600 epochs, seed 0, 0.95 h each), compared with `analysis/compare_runs.py`.
+  Figures: `results/figures/compare/mlp_bn_std_1600__mlp_bn_uinf_1600/`.
+
+| Normalized MSE, all nodes | `mlp_bn_std_1600`, validation set (200 cases) | `mlp_bn_uinf_1600`, validation set (200 cases) | Paper MLP, test set (200 cases, mean of 5 runs) |
+|---|---|---|---|
+| ux | 0.027 | 0.011 | 0.023 |
+| uy | 0.021 | 0.008 | 0.018 |
+| p | 0.055 | 0.017 | 0.043 |
+| νt | 0.065 | 0.044 | 0.062 |
+| p on the surface | 0.139 | 0.050 | 0.121 |
+
+  - The standard scale almost gives the errors of the paper. The U∞ scale is better in 194 of 200 validation cases.
+  - The 10 worst validation cases make about 62 % of the error of both runs. They have a high AoA or a thin airfoil, and most have a high U∞.
+  - The U∞ scale predicts a negative νt at 37 % of the nodes (standard scale: 20 %). This is not physical. The values are small (median 0.7 ν, the maximum νt of the reference solution is about 1000 ν).
+    They are almost all at nodes where the reference νt is less than ν. To set them to 0 changes the MSE of νt by only 0.1 %.
+- Values of the paper: we compare with Table 20 and Table 21 (task `scarce`, 200 training cases, loss = volume + surface).
+  Table 2 and Table 3 are for the task `full` (800 training cases, plain MSE). Do not use them for `scarce`.
+- Loss check: the surface mask is correct in all 400 training and validation cases, and `loss_fn` agrees with a manual calculation.
+  One step has about 181 surface nodes of 32,000 (0.57 %).
+- Drag and lift (`src/forces.py`, plots `results/runs/<run>/forces_val.png`). Check with the momentum balance on a box (14 cases):
+  CL agrees within 0.05 %, CD within 1 to 3 %.
+
+| Forces | `mlp_bn_std_1600`, validation set (200 cases) | `mlp_bn_uinf_1600`, validation set (200 cases) | Paper MLP, test set |
+|---|---|---|---|
+| CL mean relative error | 0.27 | 0.11 | 0.20 |
+| CL Spearman | 0.987 | 0.996 | 0.993 |
+| CD mean relative error | 7.9 | 4.0 | 4.5 |
+| CD Spearman | 0.01 | 0.42 | 0.25 |
+
+  - CL is good. CD is not usable: the prediction is about 5 times (U∞ scale) or 9 times (standard scale) too high.
+  - Cause: the first nodes are about 2 µm from the surface. The mean speed there is 1.7 m/s in the reference solution, but 6.5 m/s (U∞ scale)
+    and 12.7 m/s (standard scale) in the predictions. Thus the velocity gradient and the friction are too high.
+
+- Cause of the high speed near the surface (`analysis/plot_near_wall.py`, `results/figures/inputs.png`): from 2 to 100 µm, the normalized distance
+  changes by only 0.0002, and the normal is 0 at all nodes that are not on the surface. The model cannot separate these nodes.
+- Test of log10(distance) as input 8 (`--log-dist`): U∞ scale, 20 epochs, seed 1, validation set (200 cases), normalized MSE.
+
+| | ux | uy | p | νt | p on the surface | CD mean relative error | Speed / U∞ at 2 µm (reference 0.013) |
+|---|---|---|---|---|---|---|---|
+| without log10(distance) | 0.219 | 0.182 | 0.248 | 0.331 | 0.504 | 27.9 | 0.574 |
+| with log10(distance) | 0.126 | 0.116 | 0.330 | 0.271 | 0.717 | 4.5 | 0.128 |
+
+  The velocity and νt are better, but p is worse. One seed and 20 epochs only.
+
 ## Next steps
-1. Long runs on Colab, 1600 epochs each (about 1 h per run): `mlp_bn_std_1600` (setup of the paper) and `mlp_bn_uinf_1600` (U∞ scale).
-2. Compare both runs on the validation set. Select the model with the validation set only.
+1. Night run on Colab (`notebooks/colab_train.ipynb`), 1600 epochs, U∞ scale and log10(distance). Each run changes one thing compared with run 1:
+   run 1: seed 0; run 2: seed 1; run 3: weight decay 0.01; run 4: weight decay 0.1; run 5: GELU; run 6: width 128 (76,964 parameters).
+2. Compare the runs on the validation set: MSE, CL, CD and the speed near the surface. Then combine the changes that help.
+   Later: more weight for difficult nodes in the loss, the mean of several seeds, physical rules after the prediction.
 3. Calculate the final metrics on the test set one time. Only these values are directly comparable with the paper.
 4. Tasks `reynolds` and `aoa`.
 5. Later: CL and CD from the surface, then more complex models (PointNet, GraphSAGE, Graph U-Net).

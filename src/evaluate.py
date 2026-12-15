@@ -15,10 +15,9 @@ from pathlib import Path
 import matplotlib
 import numpy as np
 import pyvista as pv
-import torch
 
-from data import RAW, TARGETS, crop_mask, load_case, load_splits, load_stats, target_scale
-from model import PointwiseMLP
+from data import RAW, TARGETS, crop_mask, load_case, load_splits, load_stats
+from predict import load_predictor
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -38,14 +37,8 @@ def main():
     a = ap.parse_args()
     out = Path(a.out) / a.run
 
-    cfg = json.loads((out / "config.json").read_text())
+    predict, checkpoint, cfg = load_predictor(out)
     st = load_stats(out / "stats.json")
-    scale = cfg.get("scale", "std")
-    mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
-    model = PointwiseMLP(norm=cfg["norm"])
-    checkpoint = "best.pt" if (out / "best.pt").exists() else "last.pt"
-    model.load_state_dict(torch.load(out / checkpoint, map_location="cpu"))
-    model.eval()
     names = load_splits(cfg["task"])[a.split]
     if not names:
         ap.error(f"task {cfg['task']} has no {a.split} set")
@@ -53,9 +46,7 @@ def main():
     vol, surf_err, ranges = [], [], {k: [np.inf, -np.inf, np.inf, -np.inf] for k in TARGETS}
     for n, c in enumerate(names):
         x, y, s = load_case(c)
-        with torch.no_grad():
-            raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"])).numpy()
-        pred = (raw * std + mean) * target_scale(c, scale)  # Physical units.
+        pred = predict(c, x)  # Physical units.
         pn = (pred - st["mean_out"]) / st["std_out"]
         yn = (y - st["mean_out"]) / st["std_out"]
         vol.append(((pn[~s] - yn[~s]) ** 2).mean(0))

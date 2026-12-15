@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--scale std] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -16,27 +16,32 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data import PROCESSED, TASKS, load_case, load_splits, load_stats, target_scale
-from model import PointwiseMLP
+from data import PROCESSED, TASKS, load_case, load_splits, load_stats, model_inputs, target_scale
+from model import ACTIVATIONS, PointwiseMLP
 
 
-def scaled_stats(names, scale):
-    """Mean and standard deviation of the scaled targets over all nodes of the training set (float64 sums)."""
+def add_run_stats(stats, names, scale, log_dist):
+    """Add the mean and the standard deviation of the scaled targets and of log10(distance), from the training set."""
     n, s1, s2 = 0, 0.0, 0.0
     for c in names:
-        y = load_case(c)[1].astype(np.float64) / target_scale(c, scale)
-        n, s1, s2 = n + len(y), s1 + y.sum(0), s2 + (y ** 2).sum(0)
+        x, y, _ = load_case(c)
+        a = np.column_stack([y / target_scale(c, scale), model_inputs(x, True)[:, -1]]).astype(np.float64)
+        n, s1, s2 = n + len(a), s1 + a.sum(0), s2 + (a ** 2).sum(0)
     mean = s1 / n
-    return {"mean_scaled": mean.tolist(), "std_scaled": np.sqrt(s2 / n - mean ** 2).tolist()}
+    std = np.sqrt(s2 / n - mean ** 2)
+    stats["mean_scaled"], stats["std_scaled"] = mean[:4].tolist(), std[:4].tolist()
+    if log_dist:
+        stats["mean_in"].append(mean[4])
+        stats["std_in"].append(std[4])
 
 
-def load_normalized(names, st, dev, scale):
+def load_normalized(names, st, dev, scale, log_dist):
     """Load the cases and normalize them with the statistics of the training set."""
     mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
     out = []
     for c in names:
         x, y, s = load_case(c)
-        x = (x - st["mean_in"]) / st["std_in"]
+        x = (model_inputs(x, log_dist) - st["mean_in"]) / st["std_in"]
         y = (y / target_scale(c, scale) - mean) / std
         out.append(tuple(torch.from_numpy(v).to(dev) for v in (x.astype(np.float32), y.astype(np.float32), s)))
     return out
@@ -55,8 +60,12 @@ def main():
     ap.add_argument("--run", required=True)
     ap.add_argument("--task", default="scarce", choices=TASKS)
     ap.add_argument("--norm", default="batch", choices=["batch", "layer"])
+    ap.add_argument("--width", type=int, default=64, help="number of values per hidden layer, a multiple of 8")
+    ap.add_argument("--activation", default="relu", choices=list(ACTIVATIONS))
     ap.add_argument("--scale", default="std", choices=["std", "uinf"],
                     help="uinf: divide u and nut by U and p by U^2 of the case before the normalization")
+    ap.add_argument("--log-dist", action="store_true", help="add log10(distance) as input 8")
+    ap.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay (0: same as Adam, as in the paper)")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--nodes", type=int, default=32000, help="random nodes per case and step")
     ap.add_argument("--lr", type=float, default=1e-3, help="maximum learning rate of the one-cycle schedule")
@@ -73,18 +82,18 @@ def main():
     config = {k: v for k, v in vars(a).items() if k not in ("out", "resume")}
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
-        if {"scale": "std", **ckpt["config"]} != config:  # Old checkpoints have no scale.
+        if {"scale": "std", "log_dist": False, "weight_decay": 0.0, "width": 64, "activation": "relu", **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
         stats = json.loads((PROCESSED / f"stats_{a.task}.json").read_text())
-        if a.scale == "uinf":
-            stats.update(scaled_stats(splits["train"], a.scale))
+        if a.scale == "uinf" or a.log_dist:
+            add_run_stats(stats, splits["train"], a.scale, a.log_dist)
         (out / "stats.json").write_text(json.dumps(stats, indent=1))  # The evaluation must use the same statistics.
 
     st = load_stats(out / "stats.json")
-    train = load_normalized(splits["train"], st, dev, a.scale)
-    val = load_normalized(splits["val"], st, dev, a.scale)
+    train = load_normalized(splits["train"], st, dev, a.scale, a.log_dist)
+    val = load_normalized(splits["val"], st, dev, a.scale, a.log_dist)
 
     gen = torch.Generator(dev)
 
@@ -97,8 +106,11 @@ def main():
     print(f"loaded {len(train)} training cases and {len(val)} validation cases on {dev} in {time.time() - t0:.0f} s", flush=True)
 
     torch.manual_seed(a.seed)
-    model = PointwiseMLP(norm=a.norm).to(dev)
-    opt = torch.optim.Adam(model.parameters(), lr=a.lr)
+    model = PointwiseMLP(n_in=len(st["mean_in"]), norm=a.norm, width=a.width, activation=a.activation).to(dev)
+    # Weight decay acts on the weight matrices only, not on the bias and the batch norm parameters.
+    groups = [{"params": [q for q in model.parameters() if q.ndim > 1], "weight_decay": a.weight_decay},
+              {"params": [q for q in model.parameters() if q.ndim <= 1], "weight_decay": 0.0}]
+    opt = torch.optim.AdamW(groups, lr=a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * len(train))
     best, first, rows = float("inf"), 1, ["epoch,train_loss,val_loss,lr,epoch_time_s"]
     if ckpt:

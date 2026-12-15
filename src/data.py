@@ -33,6 +33,11 @@ def target_scale(name, scale):
     return np.array([u, u, u * u, u] if scale == "uinf" else [1, 1, 1, 1], np.float32)
 
 
+def model_inputs(x, log_dist):
+    """Add log10(distance) as input 8 if log_dist is True. The first nodes are at 1 to 2 um, the surface nodes get 1 um."""
+    return np.column_stack([x, np.log10(np.maximum(x[:, 4], 1e-6))]) if log_dist else x
+
+
 def crop_mask(xy):
     """Return True for the nodes inside the crop box."""
     return (xy[:, 0] >= BOX[0]) & (xy[:, 0] <= BOX[1]) & (xy[:, 1] >= BOX[2]) & (xy[:, 1] <= BOX[3])

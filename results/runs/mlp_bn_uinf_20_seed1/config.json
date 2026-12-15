@@ -1,0 +1,10 @@
+{
+ "run": "mlp_bn_uinf_20_seed1",
+ "task": "scarce",
+ "norm": "batch",
+ "scale": "uinf",
+ "epochs": 20,
+ "nodes": 32000,
+ "lr": 0.001,
+ "seed": 1
+}
