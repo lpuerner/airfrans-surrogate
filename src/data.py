@@ -8,6 +8,9 @@ RAW = Path("data/raw/AirfRANS")
 PROCESSED = Path("data/processed")
 INPUTS = ["x", "y", "uinf_x", "uinf_y", "dist", "nx", "ny"]
 TARGETS = ["ux", "uy", "p", "nut"]
+TASKS = ["scarce", "reynolds", "aoa"]
+BOX = (-2.0, 4.0, -1.5, 1.5)  # Crop box of the paper in m: x min, x max, y min, y max.
+NU = 1.56e-5  # Kinematic viscosity in m2/s. The chord is 1 m, thus Re = U / NU.
 
 
 def case_params(name):
@@ -24,8 +27,19 @@ def uinf(name):
     return np.array([p["U"] * np.cos(a), p["U"] * np.sin(a)], dtype=np.float32)
 
 
-def load_splits():
-    return json.loads((PROCESSED / "splits.json").read_text())
+def crop_mask(xy):
+    """Return True for the nodes inside the crop box."""
+    return (xy[:, 0] >= BOX[0]) & (xy[:, 0] <= BOX[1]) & (xy[:, 1] >= BOX[2]) & (xy[:, 1] <= BOX[3])
+
+
+def load_splits(task):
+    """Return the case names of one task: {"train": [...], "val": [...], "test": [...]}."""
+    return json.loads((PROCESSED / "splits.json").read_text())[task]
+
+
+def load_stats(path):
+    """Return the mean and the standard deviation of the training set as float32 arrays."""
+    return {k: np.array(v, np.float32) for k, v in json.loads(Path(path).read_text()).items() if k != "nodes"}
 
 
 def load_case(name):

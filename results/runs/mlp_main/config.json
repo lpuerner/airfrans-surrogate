@@ -1,0 +1,7 @@
+{
+ "run": "mlp_main",
+ "epochs": 1300,
+ "nodes": 32000,
+ "lr": 0.001,
+ "seed": 0
+}

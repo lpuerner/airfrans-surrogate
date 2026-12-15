@@ -1,7 +1,8 @@
 """Convert the AirfRANS cases of the splits to float32 .npz files and compute the normalization statistics.
 
+The script keeps only the nodes in the crop box of the paper, [-2, 4] x [-1.5, 1.5] m.
 Per case: inputs (n, 7) = x, y, uinf_x, uinf_y, dist, nx, ny; targets (n, 4) = ux, uy, p, nut; surf (n,) bool.
-The statistics (stats.json) use the training set only.
+The statistics (stats_<task>.json) use only the training set of the task.
 Usage: python src/prepare_data.py [case names ...]   (no names: all cases of splits.json)
 """
 import json
@@ -12,7 +13,7 @@ import numpy as np
 import pyvista as pv
 from scipy.spatial import cKDTree
 
-from data import PROCESSED, RAW, load_case, load_splits, uinf
+from data import PROCESSED, RAW, TASKS, crop_mask, load_case, load_splits, uinf
 
 
 def convert(name):
@@ -34,8 +35,10 @@ def convert(name):
     targets = np.column_stack([u, m.point_data["p"], m.point_data["nut"]]).astype(np.float32)
     assert np.isfinite(inputs).all() and np.isfinite(targets).all(), f"{name}: NaN or inf"
     assert np.abs(targets[surf, :2]).max() < 1e-6, f"{name}: U is not 0 m/s on the surface"
-    np.savez(PROCESSED / f"{name}.npz", inputs=inputs, targets=targets, surf=surf)
-    return len(xy), int(surf.sum())
+    keep = crop_mask(xy)
+    assert keep[surf].all(), f"{name}: the crop removes surface nodes"
+    np.savez(PROCESSED / f"{name}.npz", inputs=inputs[keep], targets=targets[keep], surf=surf[keep])
+    return int(keep.sum()), int(surf.sum())
 
 
 def stats(train):
@@ -52,13 +55,14 @@ def stats(train):
 
 
 if __name__ == "__main__":
-    splits = load_splits()
-    names = sys.argv[1:] or splits["train"] + splits["val"] + splits["test"]
+    splits = {t: load_splits(t) for t in TASKS}
+    names = sys.argv[1:] or sorted({c for s in splits.values() for v in s.values() for c in v})
     t0 = time.time()
     for i, c in enumerate(names):
         if not (PROCESSED / f"{c}.npz").exists():
             n, ns = convert(c)
             print(f"{i + 1}/{len(names)} {c}: {n} nodes, {ns} surface nodes, {time.time() - t0:.0f} s", flush=True)
     if not sys.argv[1:]:
-        (PROCESSED / "stats.json").write_text(json.dumps(stats(splits["train"]), indent=1))
-        print("stats.json written")
+        for t in TASKS:
+            (PROCESSED / f"stats_{t}.json").write_text(json.dumps(stats(splits[t]["train"]), indent=1))
+            print(f"stats_{t}.json written", flush=True)

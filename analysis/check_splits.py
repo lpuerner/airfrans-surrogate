@@ -1,60 +1,49 @@
-"""Compare the training set, the validation set and the test set to find a bias.
+"""Check the distribution of Re and AoA in the data sets of each task.
 
-Plots the input parameters per data set and the distribution of the target fields (sample of nodes per case).
-Usage: python analysis/check_splits.py   (needs data/processed/splits.json and the .npz files)
-Output: results/figures/splits/
+Prints the number of cases per bin and Kolmogorov-Smirnov (KS) tests against a uniform distribution.
+Usage: python analysis/check_splits.py   (needs only data/processed/splits.json)
+Output: results/figures/splits/{scarce,reynolds,aoa}.png
 """
 import sys
 from pathlib import Path
 
 import matplotlib
 import numpy as np
-from scipy.stats import ks_2samp
+from scipy.stats import ks_2samp, kstest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from data import TARGETS, case_params, load_case, load_splits  # noqa: E402
+from data import NU, TASKS, case_params, load_splits  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
 out = Path("results/figures/splits")
 out.mkdir(parents=True, exist_ok=True)
-splits = load_splits()
-P = {k: [case_params(c) for c in v] for k, v in splits.items()}
+PARAMS = {"Re": ("Re [million]", np.linspace(2, 6, 9)), "aoa": ("AoA [°]", np.linspace(-5, 15, 9)),
+          "thickness": ("thickness [% chord]", np.linspace(5, 20, 9))}
 
-# Input parameters.
-params = [("U", "U∞ [m/s]"), ("aoa", "AoA [°]"), ("thickness", "thickness [% chord]")]
-fig, axes = plt.subplots(1, 4, figsize=(17, 3.8), constrained_layout=True)
-for ax, (k, label) in zip(axes, params):
-    bins = np.linspace(min(p[k] for v in P.values() for p in v), max(p[k] for v in P.values() for p in v), 13)
+for task in TASKS:
+    P = {}
+    for name, cases in load_splits(task).items():
+        if cases:
+            q = [case_params(c) for c in cases]
+            P[name] = {"Re": np.array([c["U"] for c in q]) / NU / 1e6, "aoa": np.array([c["aoa"] for c in q]),
+                       "thickness": np.array([c["thickness"] for c in q]), "5-digit": np.array([c["family"] == "5-digit" for c in q])}
+    print(f"\n=== {task} ===")
+    fig, axes = plt.subplots(1, 4, figsize=(18, 4), constrained_layout=True)
+    for ax, (k, (label, bins)) in zip(axes, PARAMS.items()):
+        for name, v in P.items():
+            n, _ = np.histogram(v[k], bins)
+            u = kstest(v[k], "uniform", args=(bins[0], bins[-1] - bins[0])).pvalue
+            t = ks_2samp(v[k], P["train"][k]).pvalue
+            print(f"{k:9s} {name:5s} cases per bin {n}  p(uniform) = {u:.3f}  p(same as train) = {t:.3f}")
+            ax.hist(v[k], bins=bins, histtype="step", lw=2, density=True, label=f"{name} ({len(v[k])})")
+        ax.set(xlabel=label, ylabel="density")
     for name, v in P.items():
-        ax.hist([p[k] for p in v], bins=bins, histtype="step", density=True, label=f"{name} ({len(v)})", lw=1.5)
-    ax.set(xlabel=label, ylabel="density")
-fam = {n: np.mean([p["family"] == "5-digit" for p in v]) * 100 for n, v in P.items()}
-axes[-1].bar(list(fam), list(fam.values()), color=["C0", "C1", "C2"])
-axes[-1].set(ylabel="NACA 5-digit cases [%]", ylim=(0, 100))
-axes[0].legend()
-fig.savefig(out / "parameters.png", dpi=130)
-
-print("Kolmogorov-Smirnov test against the training set (p < 0.05: the distributions differ):")
-for k, _ in params:
-    for name in ("val", "test"):
-        r = ks_2samp([p[k] for p in P["train"]], [p[k] for p in P[name]])
-        print(f"  {k:10s} {name:5s} p = {r.pvalue:.3f}")
-print("NACA 5-digit share [%]:", {k: round(v, 1) for k, v in fam.items()})
-
-# Target fields: 2000 random nodes per case (seed 0).
-rng = np.random.default_rng(0)
-vals = {}
-for name, v in splits.items():
-    ys = [load_case(c)[1] for c in v]
-    vals[name] = np.vstack([y[rng.choice(len(y), 2000, replace=False)] for y in ys])
-fig, axes = plt.subplots(1, 4, figsize=(17, 3.8), constrained_layout=True)
-for j, (ax, k) in enumerate(zip(axes, TARGETS)):
-    lo, hi = np.percentile(vals["train"][:, j], [0.5, 99.5])
-    for name, a in vals.items():
-        ax.hist(a[:, j], bins=np.linspace(lo, hi, 60), histtype="step", density=True, label=name, lw=1.5)
-    ax.set(xlabel=k, yscale="log")
-axes[0].legend()
-fig.savefig(out / "targets.png", dpi=130)
-print("figures in", out)
+        axes[3].scatter(v["Re"], v["aoa"], s=10, label=name)
+    axes[3].set(xlabel="Re [million]", ylabel="AoA [°]")
+    axes[0].legend()
+    fig.suptitle(f"task {task}")
+    fig.savefig(out / f"{task}.png", dpi=110)
+    print("NACA 5-digit share [%]:", {n: round(100 * v["5-digit"].mean(), 1) for n, v in P.items()})
+    print("correlation of Re and AoA:", {n: round(np.corrcoef(v["Re"], v["aoa"])[0, 1], 3) for n, v in P.items()})
