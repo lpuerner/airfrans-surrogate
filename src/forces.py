@@ -5,6 +5,7 @@ The wall shear stress comes from the velocity gradient in the first cells. The v
 Usage: python src/forces.py --run mlp_bn_uinf_1600 [--split val]
 CAUTION: Use --split test only for the final result. Do not use the test set to select a model.
 Output in results/runs/<run>/: forces_<split>.csv, forces_<split>.json, forces_<split>.png. The raw data is necessary.
+Run src/reference_forces.py one time first. It saves the values of the reference solution.
 """
 import argparse
 import json
@@ -16,7 +17,7 @@ import pyvista as pv
 from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
 
-from data import NU, RAW, case_params, crop_mask, load_case, load_splits
+from data import NU, RAW, case_params, crop_mask, load_case, load_reference_forces, load_splits
 from predict import load_predictor
 
 matplotlib.use("Agg")
@@ -80,11 +81,8 @@ def main():
     out = Path(a.out) / a.run
     predict, _, cfg = load_predictor(out)
     names = load_splits(cfg["task"])[a.split]
-    rows = []
-    for c in names:
-        x, y, _ = load_case(c)
-        s = Surface(c)
-        rows.append([*s.coefficients(y), *s.coefficients(predict(c, x))])
+    ref = load_reference_forces()
+    rows = [[*ref[c], *Surface(c).coefficients(predict(c, load_case(c)[0]))] for c in names]
     v = np.array(rows)
     assert np.isfinite(v).all()
     np.savetxt(out / f"forces_{a.split}.csv", np.column_stack([names, v.round(6)]), fmt="%s", delimiter=",", comments="",

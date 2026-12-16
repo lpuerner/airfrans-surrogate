@@ -140,15 +140,45 @@ The results above use the old split (160 training and 40 validation cases).
 
   The velocity and νt are better, but p is worse. One seed and 20 epochs only.
 
+- Night run on Colab: six runs with the U∞ scale and log10(distance), 1600 epochs (`analysis/summarize_runs.py`, `analysis/plot_losses.py`,
+  `analysis/plot_forces.py`; figures in `results/figures/compare/night_runs/`). Validation set (200 cases), normalized MSE of the volume nodes:
+
+| Run | ux | uy | p | νt | p on the surface | CL relative error | CD relative error | CD Spearman | Best validation loss |
+|---|---|---|---|---|---|---|---|---|---|
+| no log10(distance) (`mlp_bn_uinf_1600`) | 0.0111 | 0.0082 | 0.0167 | 0.0439 | 0.0503 | 0.111 | 4.01 | 0.42 | 0.0229 |
+| log10(distance), seed 0 | 0.0074 | 0.0063 | 0.0160 | 0.0414 | 0.0541 | 0.093 | 0.70 | -0.14 | 0.0215 |
+| log10(distance), seed 1 | 0.0091 | 0.0076 | 0.0211 | 0.0487 | 0.0702 | 0.090 | 0.60 | 0.28 | 0.0237 |
+| weight decay 0.01 | 0.0084 | 0.0066 | 0.0189 | 0.0445 | 0.0433 | 0.129 | 0.64 | 0.08 | 0.0230 |
+| weight decay 0.1 | 0.0123 | 0.0106 | 0.0320 | 0.0538 | 0.0542 | 0.126 | 0.63 | 0.54 | 0.0297 |
+| GELU | 0.0056 | 0.0050 | 0.0119 | 0.0369 | 0.0403 | 0.097 | 0.62 | 0.32 | 0.0171 |
+| width 128 | 0.0053 | 0.0043 | 0.0185 | 0.0396 | 0.0497 | 0.075 | 0.56 | 0.45 | 0.0204 |
+
+  - log10(distance) corrects the friction. GELU is better than both seeds for each field. Width 128 is best for ux, uy, CL and CD.
+  - Weight decay does not help. Batch norm cancels a large part of its effect.
+  - `src/predict.py` uses float64. With float32, batch norm gave large rounding errors for the run with weight decay 0.1 (MSE of p 0.222).
+- Pattern of the CD errors (six runs with log10(distance), validation set, mean absolute CD error; the mean CD of the reference solution is 0.0126):
+  - Thin airfoils (below 9 %) with an AoA above 10° (9 cases): 0.027. 4-digit airfoils with camber above 4 % at less than 25 % of the chord (13 cases): 0.017.
+    All other cases (179): 0.0065. The two groups have 14 of the 20 worst cases. The training set has only 10 and 7 such cases.
+  - 90 % of the variance of the CD error comes from the pressure. The first 0.5 % of the chord makes about 20 % of the pressure drag error.
+  - A random forest predicts the mean CD error of the models from U∞, AoA and the NACA parameters (R² = 0.29, cross-validation), but not from U∞ and AoA only (R² = -0.16).
+    Thus, the models do not get sufficient information about the shape.
+- Physical limits after the prediction (Cp <= 1.002, νt >= 0, u = 0 and νt = 0 on the surface) have no measurable effect on the MSE, and change the CD error by 0.01 or less.
+- CD and CL of the reference solution are saved for all 1000 cases in `data/processed/forces_ref.csv` (`src/reference_forces.py`).
+
 ## Next steps
-1. Night run on Colab (`notebooks/colab_train.ipynb`), 1600 epochs, U∞ scale and log10(distance). Each run changes one thing compared with run 1:
-   run 1: seed 0; run 2: seed 1; run 3: weight decay 0.01; run 4: weight decay 0.1; run 5: GELU; run 6: width 128 (76,964 parameters).
-2. Compare the runs on the validation set: MSE, CL, CD and the speed near the surface. Then combine the changes that help.
-   Later: more weight for difficult nodes in the loss, the mean of several seeds, physical rules after the prediction.
-3. Calculate the final metrics on the test set one time. Only these values are directly comparable with the paper.
-4. Tasks `reynolds` and `aoa`.
-5. Later: CL and CD from the surface, then more complex models (PointNet, GraphSAGE, Graph U-Net).
-6. Use the test set only for the final result of each model.
+1. Night run on Colab (`notebooks/colab_train.ipynb`), 1600 epochs, U∞ scale, log10(distance), GELU and width 128.
+   Four runs: with and without the shape of the airfoil (`--shape`), each with seed 0 and seed 1. About 7 h on the T4 GPU (estimate).
+   Shape inputs (`data.shape_inputs`, figure `results/figures/shape_inputs.png`): the camber at 5, 10, 25, 50 and 75 % of the chord and the maximum thickness.
+   - Camber = center between the upper and the lower surface. Check with the exact NACA formula (489 4-digit cases): the largest difference is 0.1 % of the chord.
+   - A linear fit on the training set gives the camber line of the validation set from the 5 values with an RMS error of 0.017 % of the chord.
+   - The position of the maximum thickness is not an input. It is at 28.5 to 30 % of the chord in all 400 training and validation cases.
+   - The NACA numbers are not inputs. They have a different meaning for the 4-digit and the 5-digit airfoils, and 4-digit airfoils with position 0 have no camber.
+2. After this run: pressure drag as a term in the loss, with all surface nodes in each step (about 1000 instead of about 180). Not decided: the weight.
+3. Later: the mean of several seeds, more weight for difficult nodes or cases.
+4. Calculate the final metrics on the test set one time. Only these values are directly comparable with the paper.
+5. Tasks `reynolds` and `aoa`.
+6. Later: more complex models (conditioned MLP as in MARIO, PointNet, GraphSAGE, Graph U-Net).
+7. Use the test set only for the final result of each model.
 
 ## Open options for data reduction (not done)
 - Crop the domain more, weighted sampling (more nodes near the wall), fewer cases (50 / 100).

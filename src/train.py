@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--shape] [--weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -20,28 +20,27 @@ from data import PROCESSED, TASKS, load_case, load_splits, load_stats, model_inp
 from model import ACTIVATIONS, PointwiseMLP
 
 
-def add_run_stats(stats, names, scale, log_dist):
-    """Add the mean and the standard deviation of the scaled targets and of log10(distance), from the training set."""
+def add_run_stats(stats, names, scale, log_dist, shape):
+    """Add the mean and the standard deviation of the scaled targets and of the optional inputs, from the training set."""
     n, s1, s2 = 0, 0.0, 0.0
     for c in names:
         x, y, _ = load_case(c)
-        a = np.column_stack([y / target_scale(c, scale), model_inputs(x, True)[:, -1]]).astype(np.float64)
+        a = np.column_stack([y / target_scale(c, scale), model_inputs(x, log_dist, shape)[:, 7:]]).astype(np.float64)
         n, s1, s2 = n + len(a), s1 + a.sum(0), s2 + (a ** 2).sum(0)
     mean = s1 / n
     std = np.sqrt(s2 / n - mean ** 2)
     stats["mean_scaled"], stats["std_scaled"] = mean[:4].tolist(), std[:4].tolist()
-    if log_dist:
-        stats["mean_in"].append(mean[4])
-        stats["std_in"].append(std[4])
+    stats["mean_in"] += mean[4:].tolist()
+    stats["std_in"] += std[4:].tolist()
 
 
-def load_normalized(names, st, dev, scale, log_dist):
+def load_normalized(names, st, dev, scale, log_dist, shape):
     """Load the cases and normalize them with the statistics of the training set."""
     mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
     out = []
     for c in names:
         x, y, s = load_case(c)
-        x = (model_inputs(x, log_dist) - st["mean_in"]) / st["std_in"]
+        x = (model_inputs(x, log_dist, shape) - st["mean_in"]) / st["std_in"]
         y = (y / target_scale(c, scale) - mean) / std
         out.append(tuple(torch.from_numpy(v).to(dev) for v in (x.astype(np.float32), y.astype(np.float32), s)))
     return out
@@ -64,7 +63,8 @@ def main():
     ap.add_argument("--activation", default="relu", choices=list(ACTIVATIONS))
     ap.add_argument("--scale", default="std", choices=["std", "uinf"],
                     help="uinf: divide u and nut by U and p by U^2 of the case before the normalization")
-    ap.add_argument("--log-dist", action="store_true", help="add log10(distance) as input 8")
+    ap.add_argument("--log-dist", action="store_true", help="add log10(distance) as an input")
+    ap.add_argument("--shape", action="store_true", help="add the camber at 5 positions and the maximum thickness of the airfoil as inputs")
     ap.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay (0: same as Adam, as in the paper)")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--nodes", type=int, default=32000, help="random nodes per case and step")
@@ -82,18 +82,18 @@ def main():
     config = {k: v for k, v in vars(a).items() if k not in ("out", "resume")}
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
-        if {"scale": "std", "log_dist": False, "weight_decay": 0.0, "width": 64, "activation": "relu", **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+        if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu", **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
         stats = json.loads((PROCESSED / f"stats_{a.task}.json").read_text())
-        if a.scale == "uinf" or a.log_dist:
-            add_run_stats(stats, splits["train"], a.scale, a.log_dist)
+        if a.scale == "uinf" or a.log_dist or a.shape:
+            add_run_stats(stats, splits["train"], a.scale, a.log_dist, a.shape)
         (out / "stats.json").write_text(json.dumps(stats, indent=1))  # The evaluation must use the same statistics.
 
     st = load_stats(out / "stats.json")
-    train = load_normalized(splits["train"], st, dev, a.scale, a.log_dist)
-    val = load_normalized(splits["val"], st, dev, a.scale, a.log_dist)
+    train = load_normalized(splits["train"], st, dev, a.scale, a.log_dist, a.shape)
+    val = load_normalized(splits["val"], st, dev, a.scale, a.log_dist, a.shape)
 
     gen = torch.Generator(dev)
 

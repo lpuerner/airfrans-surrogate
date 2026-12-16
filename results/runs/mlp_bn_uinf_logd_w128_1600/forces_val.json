@@ -1,0 +1,34 @@
+{
+ "split": "val",
+ "cases": 200,
+ "cd": {
+  "rel_error": 0.5553925901928091,
+  "median_rel_error": 0.3432853288045078,
+  "spearman": 0.45054976374409367,
+  "r2": -4.344918778436357
+ },
+ "cl": {
+  "rel_error": 0.07546739043933069,
+  "median_rel_error": 0.0304581894434637,
+  "spearman": 0.9979719492987327,
+  "r2": 0.9960968898216647
+ },
+ "cd_pressure": {
+  "rel_error": 1.6209076185098892,
+  "median_rel_error": 0.9947991379874456,
+  "spearman": 0.601660541513538,
+  "r2": -3.5469096623292673
+ },
+ "cd_friction": {
+  "rel_error": 0.28300759814625676,
+  "median_rel_error": 0.18171848497070803,
+  "spearman": 0.254166354158854,
+  "r2": -21.7798884123051
+ },
+ "paper_mlp_scarce_test": {
+  "cd_rel_error": 4.54,
+  "cl_rel_error": 0.2,
+  "cd_spearman": 0.25,
+  "cl_spearman": 0.9927
+ }
+}

@@ -10,6 +10,7 @@ INPUTS = ["x", "y", "uinf_x", "uinf_y", "dist", "nx", "ny"]
 TARGETS = ["ux", "uy", "p", "nut"]
 TASKS = ["scarce", "reynolds", "aoa"]
 BOX = (-2.0, 4.0, -1.5, 1.5)  # Crop box of the paper in m: x min, x max, y min, y max.
+CAMBER_AT = [0.05, 0.10, 0.25, 0.50, 0.75]  # Positions of the camber inputs, as a part of the chord.
 NU = 1.56e-5  # Kinematic viscosity in m2/s. The chord is 1 m, thus Re = U / NU.
 
 
@@ -33,9 +34,29 @@ def target_scale(name, scale):
     return np.array([u, u, u * u, u] if scale == "uinf" else [1, 1, 1, 1], np.float32)
 
 
-def model_inputs(x, log_dist):
-    """Add log10(distance) as input 8 if log_dist is True. The first nodes are at 1 to 2 um, the surface nodes get 1 um."""
-    return np.column_stack([x, np.log10(np.maximum(x[:, 4], 1e-6))]) if log_dist else x
+def shape_inputs(x):
+    """Return the shape of the airfoil: the camber at 5, 10, 25, 50 and 75 % of the chord and the maximum thickness, in m (chord = 1 m).
+
+    x: the inputs of all nodes of one case. The distance of the surface nodes is 0, and the sign of ny separates the two sides.
+    """
+    s = x[x[:, 4] == 0]
+    s = s[np.argsort(s[:, 0])]
+    at = np.append(CAMBER_AT, np.linspace(0.2, 0.4, 41))  # The maximum thickness of the NACA airfoils is at 30 % of the chord.
+    a, b = (np.interp(at, s[m, 0], s[m, 1]) for m in (s[:, 6] > 0, s[:, 6] < 0))
+    n = len(CAMBER_AT)
+    return np.append((a[:n] + b[:n]) / 2, np.abs(a[n:] - b[n:]).max()).astype(np.float32)
+
+
+def model_inputs(x, log_dist, shape=False):
+    """Add the optional inputs after the 7 inputs of the paper. x: the inputs of all nodes of one case.
+
+    log_dist: log10(distance). The first nodes are at 1 to 2 um, the surface nodes get 1 um.
+    shape: the 6 values of shape_inputs, the same for all nodes of the case.
+    """
+    extra = [np.log10(np.maximum(x[:, 4], 1e-6))] if log_dist else []
+    if shape:
+        extra += [np.full(len(x), v, np.float32) for v in shape_inputs(x)]
+    return np.column_stack([x, *extra]) if extra else x
 
 
 def crop_mask(xy):
@@ -57,3 +78,12 @@ def load_case(name):
     """Return (inputs, targets, surface mask) of one processed case."""
     d = np.load(PROCESSED / f"{name}.npz")
     return d["inputs"], d["targets"], d["surf"]
+
+
+def load_reference_forces():
+    """Return {case name: (CD from the pressure, CD from the friction, CL)} of the reference solution for all processed cases."""
+    path = PROCESSED / "forces_ref.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/reference_forces.py")
+    rows = (line.split(",") for line in path.read_text().splitlines()[1:])
+    return {r[0]: tuple(map(float, r[1:])) for r in rows}
