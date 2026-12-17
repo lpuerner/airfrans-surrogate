@@ -75,7 +75,7 @@ def load_mario(folder=FOLDER):
         for _ in range(3):
             z.requires_grad_(True)
             loss = ((shape_net.modulated_forward(xy, z) - d) ** 2).mean()
-            z = (z - sdf["alpha_in"] * torch.autograd.grad(loss, z)[0]).detach()
+            z = (z - sdf["alpha_in"].to(dev) * torch.autograd.grad(loss, z)[0]).detach()
         return z.cpu().numpy()[0]
 
     def case_data(name):

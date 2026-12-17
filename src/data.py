@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from scipy.spatial import cKDTree
 
 RAW = Path("data/raw/AirfRANS")
 PROCESSED = Path("data/processed")
@@ -47,15 +48,30 @@ def shape_inputs(x):
     return np.append((a[:n] + b[:n]) / 2, np.abs(a[n:] - b[n:]).max()).astype(np.float32)
 
 
-def model_inputs(x, log_dist, shape=False):
-    """Add the optional inputs after the 7 inputs of the paper. x: the inputs of all nodes of one case.
+def surface_direction(x):
+    """Return the unit vector from the nearest surface node to each node. On the surface, it is the surface normal.
+
+    The mesh lines are not exactly normal to the surface: the direction to the nearest surface node alone has an error of about 8 deg near the surface.
+    Thus, add 3 mm (the approximate distance between two surface nodes) of the surface normal of this node. Far from the surface, this has no effect.
+    """
+    s = x[x[:, 4] == 0]
+    i = cKDTree(s[:, :2]).query(x[:, :2])[1]
+    v = x[:, :2].astype(float) - s[i, :2] + 0.003 * s[i, 5:7]
+    return (v / np.linalg.norm(v, axis=1, keepdims=True)).astype(np.float32)
+
+
+def model_inputs(x, log_dist, shape=False, direction=False):
+    """Make the inputs of the model from the 7 inputs of the paper. x: the inputs of all nodes of one case.
 
     log_dist: log10(distance). The first nodes are at 1 to 2 um, the surface nodes get 1 um.
     shape: the 6 values of shape_inputs, the same for all nodes of the case.
+    direction: replace nx, ny (0 at all nodes that are not on the surface) by surface_direction.
     """
     extra = [np.log10(np.maximum(x[:, 4], 1e-6))] if log_dist else []
     if shape:
         extra += [np.full(len(x), v, np.float32) for v in shape_inputs(x)]
+    if direction:
+        x = np.column_stack([x[:, :5], surface_direction(x)])
     return np.column_stack([x, *extra]) if extra else x
 
 

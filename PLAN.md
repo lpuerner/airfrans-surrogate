@@ -196,17 +196,37 @@ The results above use the old split (160 training and 40 validation cases).
   the MARIO files with the complete meshes of the test set (`src/pack_data.py --eval` and `--mario`). Not tested on Colab yet.
 - All result tables above this section are on the validation set, if the table does not say "paper".
 
+## Second network and fit check (2026-12-17)
+Normalized MSE, GELU, width 128, seed 0, 200 cases per set:
+
+| Run | Set | ux | uy | p | νt | p on the surface | CL relative error | CD relative error |
+|---|---|---|---|---|---|---|---|---|
+| Baseline | validation | 0.0034 | 0.0030 | 0.0136 | 0.0342 | 0.0549 | 0.074 | 0.55 |
+| Second network | validation | 0.0056 | 0.0053 | 0.0122 | 0.0406 | 0.0397 | 0.126 | 0.82 |
+| Second network, weight decay 0.1 | validation | 0.0035 | 0.0026 | 0.0060 | 0.0416 | 0.0614 | 0.069 | 0.45 |
+| Baseline | test | 0.0030 | 0.0027 | 0.0079 | 0.0184 | 0.0395 | 0.071 | 0.51 |
+| Second network | test | 0.0049 | 0.0050 | 0.0097 | 0.0226 | 0.0298 | 0.121 | 0.84 |
+| Second network, weight decay 0.1 | test | 0.0032 | 0.0028 | 0.0044 | 0.0192 | 0.0225 | 0.096 | 0.43 |
+
+- The second network without weight decay overfits (training loss 0.0003, best validation loss 0.0217; baseline 0.0010 and 0.0182).
+- With weight decay 0.1, the mean error of p is lower, but the median error of p per case is about 2 times higher (validation set: 0.0012 and 0.0006).
+  Thus, it is better for a few difficult cases and worse for the normal cases. One seed only.
+- Fit check of the baseline (seed 0, 40 training cases and 40 validation cases): CD relative error 0.35 and 0.53, R² -1.2 and -2.6.
+  The CD is also wrong for training cases, thus it is not only a generalization problem. The median MSE of p is 0.0004 and 0.0006, the mean is 0.0006 and 0.0052.
+
 ## Next steps
-1. New model (`--second`, ready, not trained yet): a small second network (2 layers with 32 neurons) reads U∞ and the 6 shape values. It gives one scale and one shift
-   for each neuron of the 7 hidden layers of the main network (GELU, width 128), after batch norm. The main network does not read these values. 137,188 parameters.
-   - Runs: seeds 0, 1 and 2, one run with weight decay 0.1 for the second network only (seed 0), and seed 2 of the baseline.
-   - Weight decay instead of dropout: without batch norm, it has its full effect in the second network. It moves the scales and shifts to the same values for all cases.
-     One seed shows only a large effect.
-2. Benchmark on the test set: new model, baseline (GELU, width 128) and MARIO.
-3. Pressure drag in the loss, with all surface nodes in each step (about 1000 instead of about 180). Not decided: the weight.
-4. Use at least 3 seeds for each comparison. Report also the median and the results without the difficult case above.
-5. Mean of several seeds as the final model. Later: Fourier features, more weight for difficult nodes or cases.
-6. Tasks `reynolds` and `aoa`.
+1. Two input ideas of MARIO (`notebooks/colab_mario_inputs.ipynb`, seed 0, GELU, width 128, not trained yet):
+   - A `--direction`: unit vector from the nearest surface node to each node. Before, the normals were 0 at all nodes that are not on the surface.
+   - B `--fourier 0.25`: 64 random Fourier features of the node inputs (not of U∞). C: both.
+   - Short test on the PC (10 epochs, 4000 nodes, seed 0), validation loss: baseline 0.461, A 0.274, B 0.245 (with 1.0: 0.251), C 0.224 (with 1.0: 0.254).
+     This shows only that the code runs and that the start of the training is faster.
+   - If an option is promising on the validation set: more seeds.
+2. MARIO on the test set: the same notebook evaluates it first. The evaluation on 2026-12-17 failed (device error, corrected in `src/mario.py`).
+3. All surface nodes in each step (about 1000 instead of about 180), then the pressure drag in the loss. Not decided: the weight.
+4. Second network with weight decay: a second seed, or together with the direction input.
+5. Gaussian process for CL and CD. Pressure of a panel method as an input.
+6. Use at least 3 seeds for each final comparison. Report also the median and the results without the difficult case above. Mean of several seeds as the final model.
+7. Tasks `reynolds` and `aoa`.
 
 ## Open options for data reduction (not done)
 - Crop the domain more, weighted sampling (more nodes near the wall), fewer cases (50 / 100).

@@ -3,8 +3,8 @@ import json
 
 import torch
 
-from data import case_columns, load_stats, model_inputs, target_scale
-from model import PointwiseMLP
+from data import load_stats, model_inputs, target_scale
+from model import build_model
 
 
 def load_predictor(run_dir):
@@ -17,15 +17,14 @@ def load_predictor(run_dir):
     scale = cfg.get("scale", "std")
     mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
     checkpoint = "best.pt" if (run_dir / "best.pt").exists() else "last.pt"
-    n_in = len(st["mean_in"])
-    model = PointwiseMLP(n_in=n_in, norm=cfg["norm"], case_cols=case_columns(n_in, cfg["shape"]) if cfg.get("second") else None,
-                         width=cfg.get("width", 64), activation=cfg.get("activation", "relu"))
+    model = build_model(cfg, len(st["mean_in"]))
     model.load_state_dict(torch.load(run_dir / checkpoint, map_location="cpu"))
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model.double().eval().to(dev)  # float32 gives large rounding errors in batch norm if the values of a layer are almost constant.
 
     def predict(name, x):
+        x = model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False), cfg.get("direction", False))
         with torch.no_grad():
-            raw = model(torch.from_numpy((model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False)) - st["mean_in"]) / st["std_in"]).to(dev).double()).cpu().numpy()
+            raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"]).to(dev).double()).cpu().numpy()
         return (raw * std + mean) * target_scale(name, scale)
     return predict, checkpoint, cfg
