@@ -8,7 +8,6 @@ The authors used the official training set of the task scarce (without 1 outlier
 CAUTION: Their result on the test set is thus not independent and can be too good. The result on our validation set is independent.
 """
 import sys
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +27,8 @@ def load_file(path):
             ("omegaconf.dictconfig.DictConfig", "omegaconf.listconfig.ListConfig", "omegaconf.base.ContainerMetadata",
              "omegaconf.base.Metadata", "omegaconf.nodes.AnyNode")]
     multi = np._core.multiarray
-    safe = [dict, list, int, defaultdict, (Any, "typing.Any"),
+    # New versions of PyTorch fill only a normal dict in the safe mode. Make a normal dict for each defaultdict.
+    safe = [dict, list, int, (lambda *_: {}, "collections.defaultdict"), (Any, "typing.Any"),
             np.ndarray, np.dtype, (multi._reconstruct, "numpy.core.multiarray._reconstruct"), (multi.scalar, "numpy.core.multiarray.scalar"),
             type(np.dtype(np.float32)), type(np.dtype(np.float64))]
     with torch.serialization.safe_globals(stub + safe):
