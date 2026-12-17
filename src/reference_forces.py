@@ -1,6 +1,6 @@
 """Calculate CD and CL of the reference solution one time for each processed case and save the values.
 
-Usage: python src/reference_forces.py   (the raw data is necessary)
+Usage: python src/reference_forces.py   (run src/prepare_surface.py first)
 Output: data/processed/forces_ref.csv. Load the values with data.load_reference_forces().
 """
 import numpy as np

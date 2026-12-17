@@ -1,0 +1,15 @@
+{
+ "run": "mlp_bn_uinf_logd_gelu_w128_1600",
+ "task": "scarce",
+ "norm": "batch",
+ "width": 128,
+ "activation": "gelu",
+ "scale": "uinf",
+ "log_dist": true,
+ "shape": false,
+ "weight_decay": 0.0,
+ "epochs": 1600,
+ "nodes": 32000,
+ "lr": 0.001,
+ "seed": 0
+}

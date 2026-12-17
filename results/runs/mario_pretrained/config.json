@@ -1,0 +1,5 @@
+{
+ "run": "mario_pretrained",
+ "task": "scarce",
+ "model": "mario"
+}

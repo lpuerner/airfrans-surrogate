@@ -165,20 +165,45 @@ The results above use the old split (160 training and 40 validation cases).
 - Physical limits after the prediction (Cp <= 1.002, νt >= 0, u = 0 and νt = 0 on the surface) have no measurable effect on the MSE, and change the CD error by 0.01 or less.
 - CD and CL of the reference solution are saved for all 1000 cases in `data/processed/forces_ref.csv` (`src/reference_forces.py`).
 
+- Second night run on Colab: GELU and width 128 together, with and without the shape inputs (`--shape`), two seeds each. Comparison with the trained MARIO model
+  of the authors (`src/mario.py`, files in `data/external/mario/`). Figures in `results/figures/compare/mario/`.
+  Validation set (200 cases), normalized MSE of the volume nodes. MARIO used the same training set (without 1 outlier) and never our validation set:
+
+| Run | ux | uy | p | νt | p on the surface | CL relative error | CD relative error | CD Spearman | Best validation loss |
+|---|---|---|---|---|---|---|---|---|---|
+| GELU, width 64 | 0.0056 | 0.0050 | 0.0119 | 0.0369 | 0.0403 | 0.097 | 0.62 | 0.32 | 0.0171 |
+| GELU, width 128, seed 0 | 0.0034 | 0.0030 | 0.0136 | 0.0342 | 0.0549 | 0.074 | 0.55 | 0.20 | 0.0182 |
+| GELU, width 128, seed 1 | 0.0040 | 0.0030 | 0.0144 | 0.0350 | 0.0561 | 0.065 | 0.49 | 0.34 | 0.0174 |
+| GELU, width 128, shape, seed 0 | 0.0060 | 0.0057 | 0.0236 | 0.0480 | 0.0624 | 0.100 | 0.44 | 0.31 | 0.0254 |
+| GELU, width 128, shape, seed 1 | 0.0040 | 0.0034 | 0.0135 | 0.0509 | 0.0713 | 0.074 | 0.33 | 0.66 | 0.0248 |
+| MARIO (about 830,000 parameters) | 0.0017 | 0.0019 | 0.0081 | 0.0198 | 0.0263 | 0.124 | 0.47 | 0.46 | - |
+
+  - One case decides the mean of p: `airFoil2D_SST_87.75_14.191_0.722_3.837_1.0_6.198` (thin airfoil, AoA 14.2°). It makes 48 to 72 % of the MSE of p of each model.
+    Its maximum νt (4351 ν) is the highest of the thin cases with a high AoA, so a separated flow is probable (not proved).
+    Without this case, MARIO has 0.0023 for p. The paper gives 0.0024 (test set).
+  - MARIO has lower field errors (median per case about half of ours), but not a better CD, and a worse CL.
+  - Shape inputs: CD is better in both seeds (0.52 to 0.39), but the validation loss is worse. The difference is not certain (t-test with two seeds each: p = 0.17).
+  - The mean CD of the four runs with width 128 has a relative error of 0.32 and a Spearman value of 0.46.
+  - The code of MARIO uses the test set to select the checkpoint and to decrease the learning rate. Its values on the test set are not independent.
+  - The code of MARIO scales and shifts each neuron: ReLU((1 + s) (W x + b) + s). The paper gives only the shift.
+- Evaluation: `src/evaluate.py` calculates the fields, CD and CL with one prediction per case and saves the error of each case. The raw data is not necessary
+  (`src/prepare_surface.py` saves the surface geometry). The results are identical to the old scripts (six runs). The Colab notebook starts it after each training run (not tested on Colab yet).
+
+## Data sets for the results (decided on 2026-12-17)
+- Training set: trains the model. Validation set: selects the best epoch and our options.
+- Test set (`full_test`, 200 cases, the same as in the papers): final benchmark of each model, and each comparison with a paper.
+- All evaluations for the benchmark are on Colab, also the trained MARIO model. `data/scarce_eval.tar` contains the test set, and `data/mario.tar` contains
+  the MARIO files with the complete meshes of the test set (`src/pack_data.py --eval` and `--mario`). Not tested on Colab yet.
+- All result tables above this section are on the validation set, if the table does not say "paper".
+
 ## Next steps
-1. Night run on Colab (`notebooks/colab_train.ipynb`), 1600 epochs, U∞ scale, log10(distance), GELU and width 128.
-   Four runs: with and without the shape of the airfoil (`--shape`), each with seed 0 and seed 1. About 7 h on the T4 GPU (estimate).
-   Shape inputs (`data.shape_inputs`, figure `results/figures/shape_inputs.png`): the camber at 5, 10, 25, 50 and 75 % of the chord and the maximum thickness.
-   - Camber = center between the upper and the lower surface. Check with the exact NACA formula (489 4-digit cases): the largest difference is 0.1 % of the chord.
-   - A linear fit on the training set gives the camber line of the validation set from the 5 values with an RMS error of 0.017 % of the chord.
-   - The position of the maximum thickness is not an input. It is at 28.5 to 30 % of the chord in all 400 training and validation cases.
-   - The NACA numbers are not inputs. They have a different meaning for the 4-digit and the 5-digit airfoils, and 4-digit airfoils with position 0 have no camber.
-2. After this run: pressure drag as a term in the loss, with all surface nodes in each step (about 1000 instead of about 180). Not decided: the weight.
-3. Later: the mean of several seeds, more weight for difficult nodes or cases.
-4. Calculate the final metrics on the test set one time. Only these values are directly comparable with the paper.
-5. Tasks `reynolds` and `aoa`.
-6. Later: more complex models (conditioned MLP as in MARIO, PointNet, GraphSAGE, Graph U-Net).
-7. Use the test set only for the final result of each model.
+1. New model: a small second network reads U∞ and the shape, and scales and shifts each hidden layer (idea of MARIO). Our shape inputs in layer 1 are not continued.
+   Add the scale and the shift after batch norm, because batch norm removes a constant value per case. Not decided: the details.
+2. Benchmark on the test set: new model, baseline (GELU, width 128) and MARIO.
+3. Pressure drag in the loss, with all surface nodes in each step (about 1000 instead of about 180). Not decided: the weight.
+4. Use at least 3 seeds for each comparison. Report also the median and the results without the difficult case above.
+5. Mean of several seeds as the final model. Later: Fourier features, more weight for difficult nodes or cases.
+6. Tasks `reynolds` and `aoa`.
 
 ## Open options for data reduction (not done)
 - Crop the domain more, weighted sampling (more nodes near the wall), fewer cases (50 / 100).
