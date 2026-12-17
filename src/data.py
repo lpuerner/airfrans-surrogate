@@ -59,6 +59,11 @@ def model_inputs(x, log_dist, shape=False):
     return np.column_stack([x, *extra]) if extra else x
 
 
+def case_columns(n_in, shape):
+    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs."""
+    return [2, 3] + (list(range(n_in - 6, n_in)) if shape else [])
+
+
 def crop_mask(xy):
     """Return True for the nodes inside the crop box."""
     return (xy[:, 0] >= BOX[0]) & (xy[:, 0] <= BOX[1]) & (xy[:, 1] >= BOX[2]) & (xy[:, 1] <= BOX[3])

@@ -1,4 +1,5 @@
 """Pointwise MLP surrogate model (default: same layout as the MLP in the code of the AirfRANS authors, about 20k parameters)."""
+import torch
 import torch.nn as nn
 
 ACTIVATIONS = {"relu": nn.ReLU, "gelu": nn.GELU, "silu": nn.SiLU, "tanh": nn.Tanh}
@@ -22,16 +23,53 @@ class PointwiseMLP(nn.Module):
     norm="batch" (paper): the statistics come from the nodes of the case. Give the nodes of one case only per call.
     The prediction of a node then depends on the other nodes of the case.
     norm="layer": each node is independent.
+
+    case_cols: columns of the inputs that are constant in one case (idea of MARIO, Catalani et al. 2025).
+    The main network does not read them. A small second network reads them and gives one scale and one shift for each hidden neuron:
+    act((1 + scale) * h + shift). This is after the normalization, because batch norm removes a constant value per case.
+    All scales and shifts are 0 at the start. Give the nodes of one case only per call.
     """
 
-    def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu"):
+    def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu", case_cols=None, second_width=32):
         super().__init__()
         w, z, act = width, width // 8, ACTIVATIONS[activation]
+        self.case_cols = case_cols
+        self.node_cols = [i for i in range(n_in) if i not in (case_cols or [])]
+        n_in = len(self.node_cols)
         self.net = nn.Sequential(
             *mlp([n_in, w, w, z], act),
             *mlp([z, w, w, w, z], act, norm=norm),
             *mlp([z, w, w, n_out], act),
         )
 
+        if case_cols:
+            self.hidden = sum(isinstance(m, act) for m in self.net)
+            self.second = nn.Sequential(*mlp([len(case_cols), second_width, second_width, 2 * w * self.hidden], act))
+            nn.init.zeros_(self.second[-1].weight)
+            nn.init.zeros_(self.second[-1].bias)
+
     def forward(self, x):
-        return self.net(x)
+        if not self.case_cols:
+            return self.net(x)
+        mod = iter(self.second(x[0, self.case_cols]).view(self.hidden, 2, -1))
+        h = x[:, self.node_cols]
+        for m in self.net:
+            if not isinstance(m, (nn.Linear, nn.BatchNorm1d, nn.LayerNorm)):  # Before each activation function.
+                scale, shift = next(mod)
+                h = (1 + scale) * h + shift
+            h = m(h)
+        return h
+
+
+if __name__ == "__main__":  # Self-check of the second network.
+    torch.manual_seed(0)
+    x = torch.randn(50, 14)
+    cols = [2, 3, 8, 9, 10, 11, 12, 13]
+    x[:, cols] = x[0, cols]
+    model = PointwiseMLP(n_in=14, width=128, activation="gelu", case_cols=cols)
+    assert torch.allclose(model(x), model.net(x[:, model.node_cols]))  # No effect at the start.
+    nn.init.normal_(model.second[-1].weight, std=0.01)
+    x2 = x.clone()
+    x2[:, 13] += 1
+    assert (model(x) - model(x2)).abs().max() > 1e-4  # The shape has an effect, batch norm does not remove it.
+    print("ok,", sum(p.numel() for p in model.parameters()), "parameters")

@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--shape] [--weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -16,7 +16,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data import PROCESSED, TASKS, load_case, load_splits, load_stats, model_inputs, target_scale
+from data import PROCESSED, TASKS, case_columns, load_case, load_splits, load_stats, model_inputs, target_scale
 from model import ACTIVATIONS, PointwiseMLP
 
 
@@ -65,6 +65,9 @@ def main():
                     help="uinf: divide u and nut by U and p by U^2 of the case before the normalization")
     ap.add_argument("--log-dist", action="store_true", help="add log10(distance) as an input")
     ap.add_argument("--shape", action="store_true", help="add the camber at 5 positions and the maximum thickness of the airfoil as inputs")
+    ap.add_argument("--second", action="store_true",
+                    help="a small second network reads U_inf and the shape inputs, and scales and shifts each hidden neuron of the main network")
+    ap.add_argument("--second-weight-decay", type=float, default=0.0, help="AdamW weight decay for the second network only")
     ap.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay (0: same as Adam, as in the paper)")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--nodes", type=int, default=32000, help="random nodes per case and step")
@@ -82,7 +85,8 @@ def main():
     config = {k: v for k, v in vars(a).items() if k not in ("out", "resume")}
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
-        if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu", **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+        if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
+            "second": False, "second_weight_decay": 0.0, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
@@ -106,10 +110,15 @@ def main():
     print(f"loaded {len(train)} training cases and {len(val)} validation cases on {dev} in {time.time() - t0:.0f} s", flush=True)
 
     torch.manual_seed(a.seed)
-    model = PointwiseMLP(n_in=len(st["mean_in"]), norm=a.norm, width=a.width, activation=a.activation).to(dev)
+    n_in = len(st["mean_in"])
+    model = PointwiseMLP(n_in=n_in, norm=a.norm, width=a.width, activation=a.activation,
+                         case_cols=case_columns(n_in, a.shape) if a.second else None).to(dev)
     # Weight decay acts on the weight matrices only, not on the bias and the batch norm parameters.
-    groups = [{"params": [q for q in model.parameters() if q.ndim > 1], "weight_decay": a.weight_decay},
-              {"params": [q for q in model.parameters() if q.ndim <= 1], "weight_decay": 0.0}]
+    named = list(model.named_parameters())
+    groups = [{"params": [q for n, q in named if q.ndim > 1 and not n.startswith("second.")], "weight_decay": a.weight_decay},
+              {"params": [q for n, q in named if q.ndim <= 1], "weight_decay": 0.0}]
+    if a.second:
+        groups.append({"params": [q for n, q in named if q.ndim > 1 and n.startswith("second.")], "weight_decay": a.second_weight_decay})
     opt = torch.optim.AdamW(groups, lr=a.lr)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * len(train))
     best, first, rows = float("inf"), 1, ["epoch,train_loss,val_loss,lr,epoch_time_s"]

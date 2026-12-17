@@ -197,8 +197,11 @@ The results above use the old split (160 training and 40 validation cases).
 - All result tables above this section are on the validation set, if the table does not say "paper".
 
 ## Next steps
-1. New model: a small second network reads U∞ and the shape, and scales and shifts each hidden layer (idea of MARIO). Our shape inputs in layer 1 are not continued.
-   Add the scale and the shift after batch norm, because batch norm removes a constant value per case. Not decided: the details.
+1. New model (`--second`, ready, not trained yet): a small second network (2 layers with 32 neurons) reads U∞ and the 6 shape values. It gives one scale and one shift
+   for each neuron of the 7 hidden layers of the main network (GELU, width 128), after batch norm. The main network does not read these values. 137,188 parameters.
+   - Runs: seeds 0, 1 and 2, one run with weight decay 0.1 for the second network only (seed 0), and seed 2 of the baseline.
+   - Weight decay instead of dropout: without batch norm, it has its full effect in the second network. It moves the scales and shifts to the same values for all cases.
+     One seed shows only a large effect.
 2. Benchmark on the test set: new model, baseline (GELU, width 128) and MARIO.
 3. Pressure drag in the loss, with all surface nodes in each step (about 1000 instead of about 180). Not decided: the weight.
 4. Use at least 3 seeds for each comparison. Report also the median and the results without the difficult case above.
