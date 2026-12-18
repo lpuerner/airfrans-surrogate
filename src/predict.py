@@ -24,7 +24,7 @@ def load_predictor(run_dir):
 
     def predict(name, x):
         x = model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False), cfg.get("direction", False),
-                         load_panel(name) if cfg.get("panel") else None)
+                         load_panel(name, cfg.get("boundary_layer", False)) if cfg.get("panel") else None)
         with torch.no_grad():
             raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"]).to(dev).double()).cpu().numpy()
         return (raw * std + mean) * target_scale(name, scale)

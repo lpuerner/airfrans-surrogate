@@ -60,13 +60,21 @@ def surface_direction(x):
     return (v / np.linalg.norm(v, axis=1, keepdims=True)).astype(np.float32)
 
 
-def load_panel(name):
-    """Return the potential flow of src/panel.py: ux / U_inf, uy / U_inf, p / U_inf^2 at the nodes (n, 3), and CL."""
+def load_panel(name, layer=False):
+    """Return the result of src/panel.py: (values at the nodes, values of the case).
+
+    The potential flow: ux / U_inf, uy / U_inf, p / U_inf^2 at the nodes, and CL of the case.
+    layer: add log10(theta) and the speed at the nearest surface node, and log10(theta) at the trailing edge, upper and lower side.
+    """
     path = PROCESSED / "panel" / f"{name}.npz"
     if not path.exists():
         raise FileNotFoundError(f"{path} does not exist. Run: python src/panel.py")
     d = np.load(path)
-    return d["nodes"], d["cl"]
+    if not layer:
+        return d["nodes"], d["cl"].reshape(1)
+    if "theta_te" not in d:
+        raise KeyError(f"{path} does not have the boundary layer. Run: python src/panel.py")
+    return np.column_stack([d["nodes"], d["layer"]]), np.append(d["cl"], d["theta_te"])
 
 
 def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
@@ -75,7 +83,7 @@ def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
     log_dist: log10(distance). The first nodes are at 1 to 2 um, the surface nodes get 1 um.
     shape: the 6 values of shape_inputs, the same for all nodes of the case.
     direction: replace nx, ny (0 at all nodes that are not on the surface) by surface_direction.
-    panel: the result of load_panel. Add the potential flow at the nodes and its CL. The CL is the last column.
+    panel: the result of load_panel. Add its values at the nodes and its values of the case. The values of the case are the last columns.
     """
     extra = [np.log10(np.maximum(x[:, 4], 1e-6))] if log_dist else []
     if panel is not None:
@@ -83,15 +91,15 @@ def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
     if shape:
         extra += [np.full(len(x), v, np.float32) for v in shape_inputs(x)]
     if panel is not None:
-        extra.append(np.full(len(x), panel[1], np.float32))
+        extra += [np.full(len(x), v, np.float32) for v in panel[1]]
     if direction:
         x = np.column_stack([x[:, :5], surface_direction(x)])
     return np.column_stack([x, *extra]) if extra else x
 
 
-def case_columns(n_in, shape, panel=False):
-    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs and the CL of the panel method."""
-    return [2, 3] + list(range(n_in - 6 * shape - panel, n_in))
+def case_columns(n_in, shape, panel=False, layer=False):
+    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs, the CL and the 2 theta of the panel method."""
+    return [2, 3] + list(range(n_in - 6 * shape - panel - 2 * layer, n_in))
 
 
 def overfitting_rate(log):
