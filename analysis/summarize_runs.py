@@ -13,7 +13,7 @@ import matplotlib
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
-from data import load_splits  # noqa: E402
+from data import load_splits, overfitting_rate  # noqa: E402
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
@@ -31,16 +31,16 @@ R = [Path("results/runs") / r for r in runs]
 short = [r.replace("mlp_bn_", "").replace("_1600", "") for r in runs]
 names = load_splits("scarce")[a.split]
 
-cols = ["ux", "uy", "p", "nut", "p_surface", "cl_rel_error", "cl_spearman", "cd_rel_error", "cd_spearman", "train_loss", "val_loss", "epoch_time_s"]
+cols = ["ux", "uy", "p", "nut", "p_surface", "cl_rel_error", "cl_spearman", "cd_rel_error", "cd_spearman", "train_loss", "val_loss", "overfitting", "epoch_time_s"]
 T = []
 for r in R:
     m, f = json.loads((r / f"metrics_{a.split}.json").read_text()), json.loads((r / f"forces_{a.split}.json").read_text())
     assert m["cases"] == f["cases"] == len(names) and m["split"] == f["split"] == a.split
-    loss = [np.nan] * 3  # Trained models of other authors have no log.
+    loss = [np.nan] * 4  # Trained models of other authors have no log.
     if (r / "log.csv").exists():
         d = np.genfromtxt(r / "log.csv", delimiter=",", names=True)
         b = d["val_loss"].argmin()
-        loss = [d["train_loss"][b], d["val_loss"][b], np.median(d["epoch_time_s"])]
+        loss = [d["train_loss"][b], d["val_loss"][b], overfitting_rate(d), np.median(d["epoch_time_s"])]
     T.append([*m["mse_volume_normalized"].values(), m["mse_surface_normalized"]["p"], f["cl"]["rel_error"], f["cl"]["spearman"],
               f["cd"]["rel_error"], f["cd"]["spearman"], *loss])
 T = np.array(T)

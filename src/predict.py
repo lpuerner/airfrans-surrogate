@@ -3,7 +3,7 @@ import json
 
 import torch
 
-from data import load_stats, model_inputs, target_scale
+from data import load_panel, load_stats, model_inputs, target_scale
 from model import build_model
 
 
@@ -23,7 +23,8 @@ def load_predictor(run_dir):
     model.double().eval().to(dev)  # float32 gives large rounding errors in batch norm if the values of a layer are almost constant.
 
     def predict(name, x):
-        x = model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False), cfg.get("direction", False))
+        x = model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False), cfg.get("direction", False),
+                         load_panel(name) if cfg.get("panel") else None)
         with torch.no_grad():
             raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"]).to(dev).double()).cpu().numpy()
         return (raw * std + mean) * target_scale(name, scale)

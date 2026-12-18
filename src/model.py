@@ -75,7 +75,7 @@ class PointwiseMLP(nn.Module):
 
 def build_model(cfg, n_in):
     """Make the model from the config of a run. Old configs do not have all options."""
-    cols = case_columns(n_in, cfg.get("shape", False))
+    cols = case_columns(n_in, cfg.get("shape", False), cfg.get("panel", False))
     sigma = cfg.get("fourier", 0.0)
     return PointwiseMLP(n_in=n_in, norm=cfg["norm"], width=cfg.get("width", 64), activation=cfg.get("activation", "relu"),
                         case_cols=cols if cfg.get("second") else None,
@@ -95,5 +95,7 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
     assert (model(x) - model(x2)).abs().max() > 1e-4  # The shape has an effect, batch norm does not remove it.
     f = build_model({"norm": "batch", "width": 128, "activation": "gelu", "fourier": 0.25}, 8)
     assert f.fourier_cols == [0, 1, 4, 5, 6, 7] and f.net[0].in_features == 8 + 128 and f(x[:, :8]).shape == (50, 4)
+    p = build_model({"norm": "batch", "width": 128, "activation": "gelu", "shape": True, "second": True, "panel": True}, 18)
+    assert p.node_cols == [0, 1, 4, 5, 6, 7, 8, 9, 10] and p.case_cols == [2, 3, *range(11, 18)]
     assert "frequencies" in f.state_dict() and not f.frequencies.requires_grad
     print("ok,", sum(p.numel() for p in model.parameters()), "parameters with the second network,", sum(p.numel() for p in f.parameters()), "with Fourier features")

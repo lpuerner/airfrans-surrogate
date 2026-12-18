@@ -60,24 +60,46 @@ def surface_direction(x):
     return (v / np.linalg.norm(v, axis=1, keepdims=True)).astype(np.float32)
 
 
-def model_inputs(x, log_dist, shape=False, direction=False):
+def load_panel(name):
+    """Return the potential flow of src/panel.py: ux / U_inf, uy / U_inf, p / U_inf^2 at the nodes (n, 3), and CL."""
+    path = PROCESSED / "panel" / f"{name}.npz"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/panel.py")
+    d = np.load(path)
+    return d["nodes"], d["cl"]
+
+
+def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
     """Make the inputs of the model from the 7 inputs of the paper. x: the inputs of all nodes of one case.
 
     log_dist: log10(distance). The first nodes are at 1 to 2 um, the surface nodes get 1 um.
     shape: the 6 values of shape_inputs, the same for all nodes of the case.
     direction: replace nx, ny (0 at all nodes that are not on the surface) by surface_direction.
+    panel: the result of load_panel. Add the potential flow at the nodes and its CL. The CL is the last column.
     """
     extra = [np.log10(np.maximum(x[:, 4], 1e-6))] if log_dist else []
+    if panel is not None:
+        extra.append(panel[0])
     if shape:
         extra += [np.full(len(x), v, np.float32) for v in shape_inputs(x)]
+    if panel is not None:
+        extra.append(np.full(len(x), panel[1], np.float32))
     if direction:
         x = np.column_stack([x[:, :5], surface_direction(x)])
     return np.column_stack([x, *extra]) if extra else x
 
 
-def case_columns(n_in, shape):
-    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs."""
-    return [2, 3] + (list(range(n_in - 6, n_in)) if shape else [])
+def case_columns(n_in, shape, panel=False):
+    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs and the CL of the panel method."""
+    return [2, 3] + list(range(n_in - 6 * shape - panel, n_in))
+
+
+def overfitting_rate(log):
+    """Return validation loss / training loss at the end of the training: the median of the last 25 epochs. nan if there is no validation set.
+
+    The epoch with the lowest validation loss is not a good basis: it is at a different time in each run, and the rate increases during the training.
+    """
+    return float(np.median(log["val_loss"][-25:] / log["train_loss"][-25:]))
 
 
 def crop_mask(xy):

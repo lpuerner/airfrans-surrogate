@@ -214,18 +214,39 @@ Normalized MSE, GELU, width 128, seed 0, 200 cases per set:
 - Fit check of the baseline (seed 0, 40 training cases and 40 validation cases): CD relative error 0.35 and 0.53, R² -1.2 and -2.6.
   The CD is also wrong for training cases, thus it is not only a generalization problem. The median MSE of p is 0.0004 and 0.0006, the mean is 0.0006 and 0.0052.
 
+## Runs A, B, C and more seeds (2026-12-18)
+Normalized MSE, GELU, width 128, 1600 epochs, 200 cases. The overfitting rate is validation loss / training loss, median of the last 25 epochs.
+
+| Run | Set | ux | p | νt | p, median case | CL error | CD error | Overfitting rate |
+|---|---|---|---|---|---|---|---|---|
+| Baseline, seeds 0 / 1 / 2 | validation | 0.0034 / 0.0040 / 0.0036 | 0.0136 / 0.0144 / 0.0132 | 0.034 / 0.035 / 0.034 | 0.0006 / 0.0005 / 0.0005 | 0.074 / 0.065 / 0.066 | 0.55 / 0.49 / 0.47 | 19 / 17 / 18 |
+| A: direction, seed 0 | validation | 0.0023 | 0.0165 | 0.026 | 0.0004 | 0.053 | 0.51 | 31 |
+| B: Fourier, seed 0 | validation | 0.0033 | 0.0218 | 0.040 | 0.0008 | 0.084 | 0.68 | 31 |
+| C: both, seed 0 | validation | 0.0021 | 0.0202 | 0.041 | 0.0005 | 0.044 | 0.51 | 39 |
+| Second network, seeds 0 / 1 / 2 | validation | 0.0056 / 0.0015 / 0.0018 | 0.0122 / 0.0056 / 0.0102 | 0.041 / 0.036 / 0.030 | 0.0018 / 0.0002 / 0.0002 | 0.126 / 0.053 / 0.076 | 0.82 / 0.33 / 0.33 | 98 / 55 / 60 |
+| Second network, seeds 1 / 2 | test | 0.0011 / 0.0015 | 0.0036 / 0.0073 | 0.008 / 0.008 | 0.0003 / 0.0002 | 0.067 / 0.089 | 0.32 / 0.33 | 55 / 60 |
+| MARIO (trained by the authors) | test | 0.0014 | 0.0029 | 0.005 | 0.0003 | 0.127 | 0.52 | unknown |
+
+- The second network (seed 1) is the best model. It is near MARIO for the velocity and p, and better for CL and CD.
+- The direction input helps for most cases. The Fourier features do not help.
+- Seed 0 of the second network: `best.pt` is from epoch 521, a lucky value of the validation loss. On 20 validation cases, the median error of p is 0.0019 with `best.pt` and 0.0003 with `last.pt`.
+  This also has a possible effect on the run with weight decay 0.1 (best epoch 1025).
+
+## Panel method (2026-12-18)
+`src/panel.py` calculates the potential flow (Hess and Smith). `--panel` adds ux, uy and p of the potential flow at each node to the main network, and its CL to the second network.
+- Check: CL of a Joukowski airfoil within 1 % of the exact solution, velocity around a cylinder within 0.002 U∞.
+- Training set, 200 cases: correlation of CL 0.994 (the panel CL is about 18 % too high), R² of p on the surface 0.94.
+  The potential flow explains 90 % of the variance of p, 80 % of uy and 26 % of ux (no boundary layer, no wake).
+- The difference RANS - potential flow is not a good target: for ux nearer than 0.1 mm to the surface, it is about 11 times larger than the variance of ux.
+- Time: about 7 s per case on the PC (one CPU thread). Not trained yet, the benefit is unknown.
+
 ## Next steps
-1. Two input ideas of MARIO (`notebooks/colab_mario_inputs.ipynb`, seed 0, GELU, width 128, not trained yet):
-   - A `--direction`: unit vector from the nearest surface node to each node. Before, the normals were 0 at all nodes that are not on the surface.
-   - B `--fourier 0.25`: 64 random Fourier features of the node inputs (not of U∞). C: both.
-   - Short test on the PC (10 epochs, 4000 nodes, seed 0), validation loss: baseline 0.461, A 0.274, B 0.245 (with 1.0: 0.251), C 0.224 (with 1.0: 0.254).
-     This shows only that the code runs and that the start of the training is faster.
-   - If an option is promising on the validation set: more seeds.
-2. MARIO on the test set: the same notebook evaluates it first. The evaluation on 2026-12-17 failed (device error, corrected in `src/mario.py`).
-3. All surface nodes in each step (about 1000 instead of about 180), then the pressure drag in the loss. Not decided: the weight.
-4. Second network with weight decay: a second seed, or together with the direction input.
-5. Gaussian process for CL and CD. Pressure of a panel method as an input.
-6. Use at least 3 seeds for each final comparison. Report also the median and the results without the difficult case above. Mean of several seeds as the final model.
+1. `notebooks/colab_train.ipynb`, second network, seed 1: weight decay 0.05, and the panel method. Compare with the complete run of seed 1.
+2. Decide: use `last.pt` for all models? Evaluate `last.pt` of the second network seed 0, of weight decay 0.1 and of Fourier.
+3. Second network together with the direction input. If the panel method helps: more seeds, also with the direction input.
+4. All surface nodes in each step (about 1000 instead of about 180), then the pressure drag in the loss. Not decided: the weight.
+5. Gaussian process for CL and CD.
+6. Use at least 3 seeds for each final comparison. Report also the median. Mean of several seeds as the final model.
 7. Tasks `reynolds` and `aoa`.
 
 ## Open options for data reduction (not done)

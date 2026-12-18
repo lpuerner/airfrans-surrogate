@@ -8,7 +8,7 @@ The final results come from the test set (the same 200 cases as in the papers).
 CAUTION: Use --split val to select a model or an option. If you use the test set for this, its results are too good.
 The raw data is necessary only for the plots of the cases. Use --plots 0 on Google Colab.
 Output in results/runs/<run>/ (<split> = val or test):
-- metrics_<split>.json, forces_<split>.{json,csv,png}: the results of all cases together, and CD and CL of each case
+- metrics_<split>.json (with the overfitting rate: validation loss / training loss, median of the last 25 epochs), forces_<split>.{json,csv,png}: the results of all cases together, and CD and CL of each case
 - cases_<split>.csv: the error of each case. near_wall_<split>.csv: the mean speed for each distance from the surface
 - loss.png, case_<n>_{reference,prediction,error}_airfoil.png
 """
@@ -21,7 +21,7 @@ import matplotlib
 import numpy as np
 import pyvista as pv
 
-from data import RAW, TARGETS, case_params, crop_mask, load_case, load_reference_forces, load_splits, load_stats
+from data import RAW, TARGETS, case_params, crop_mask, load_case, load_reference_forces, load_splits, load_stats, overfitting_rate
 from forces import Surface, save_forces
 from predict import load_predictor
 
@@ -90,13 +90,17 @@ def main():
                "ranges_reference_min_max_prediction_min_max": {k: [float(v) for v in r] for k, r in ranges.items()}}
     if cfg["task"] == "scarce":
         metrics["paper_mlp_scarce_test"] = PAPER_MLP_SCARCE
+    log = None
+    if (out / "log.csv").exists():  # Trained models of other authors have no log.
+        log = np.genfromtxt(out / "log.csv", delimiter=",", names=True)
+        if np.isfinite(log["val_loss"]).all():  # The tasks reynolds and aoa have no validation set.
+            metrics["overfitting_rate"] = round(overfitting_rate(log), 2)
     (out / f"metrics_{a.split}.json").write_text(json.dumps(metrics, indent=1))
     print(json.dumps(metrics, indent=1))
     save_forces(out, a.split, names, np.array(forces), a.run, cfg["task"])
 
-    if not (out / "log.csv").exists():  # Trained models of other authors have no log.
+    if log is None:
         return
-    log = np.genfromtxt(out / "log.csv", delimiter=",", names=True)
     fig, ax = plt.subplots(figsize=(7, 4), constrained_layout=True)
     ax.semilogy(log["epoch"], log["train_loss"], label="train loss")
     ax.semilogy(log["epoch"], log["val_loss"], label="val loss")
