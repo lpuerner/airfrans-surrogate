@@ -52,4 +52,4 @@ python src/train.py --run my_run --epochs 1600 --scale uinf --log-dist --activat
 python src/evaluate.py --run my_run --split test --plots 0
 ```
 
-`notebooks/colab_train.ipynb` does the training on Google Colab. `PLAN.md` contains all decisions and results.
+`notebooks/colab_train.ipynb` does the training on Google Colab.

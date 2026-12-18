@@ -2,6 +2,9 @@
 data/
 # Paper system (CLAUDE.md rule 10).
 References/
+scripts/papers.py
+# Project plan (local only).
+PLAN.md
 # Training output: checkpoints and logs. Keep the metrics and the figures.
 *.pt
 *.log
