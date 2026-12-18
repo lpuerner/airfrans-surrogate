@@ -80,7 +80,7 @@ def surface_loop(points, lines):
     assert all(len(v) == 2 for v in nb), "the surface is not one closed line"
     loop = [0, nb[0][0]]
     while loop[-1] != 0:
-        loop.append(nb[loop[-1]][nb[loop[-1]][0] == loop[-2]])
+        loop.append(nb[loop[-1]][int(nb[loop[-1]][0] == loop[-2])])
     assert len(loop) == len(points) + 1, "the surface is not one closed line"
     x, y = points[loop].T
     return loop if (x[:-1] * y[1:] - x[1:] * y[:-1]).sum() < 0 else loop[::-1]
