@@ -11,29 +11,42 @@ It approximates a CFD solver (RANS, OpenFOAM). The drag coefficient CD and the l
 ## Results
 
 Test set, 200 cases. The fields show the mean squared error, normalized with the statistics of the training set. CL and CD show the mean relative error. Lower is better.
-The values of the fields are multiplied by 100: 0.056 (×10⁻²) means 0.00056. **Bold**: best value. <ins>Underlined</ins>: second best value.
+The values of the fields are multiplied by 100: 0.037 (×10⁻²) means 0.00037. **Bold**: best value. <ins>Underlined</ins>: second best value.
+
+### Our best model and the models of other authors
 
 | Model | ux (×10⁻²) | uy (×10⁻²) | p (×10⁻²) | νt (×10⁻²) | p on the surface (×10⁻²) | CL | CD |
 |---|---|---|---|---|---|---|---|
-| MLP with second network, panel method and weight decay (our best model) | <ins>0.037</ins> | <ins>0.033</ins> | **0.030** | <ins>0.470</ins> | **0.089** | <ins>0.035</ins> | 0.26 |
-| MLP with second network and panel method | 0.056 | 0.054 | 0.060 | **0.451** | <ins>0.160</ins> | 0.039 | <ins>0.18</ins> |
-| NeuralFoil with our correction (only CD and CL, no flow field) | – | – | – | – | – | **0.004** | **0.003** |
-| MLP with second network | 0.113 | 0.125 | 0.358 | 0.799 | 2.09 | 0.067 | 0.32 |
-| MLP (our baseline) | 0.343 | 0.277 | 0.875 | 1.54 | 3.89 | 0.076 | 0.45 |
-| [MARIO](https://arxiv.org/abs/2505.14704) (trained model of the authors, our evaluation) | 0.139 | 0.124 | 0.288 | 0.525 | 1.89 | 0.127 | 0.52 |
-| [GLOBE](https://arxiv.org/abs/2511.15856) (values from the paper) | **0.024** | **0.015** | <ins>0.050</ins> | – | 0.189 | – | – |
+| **Our best model** (MLP with second network, panel method and weight decay) | <ins>0.037</ins> | <ins>0.033</ins> | **0.030** | **0.470** | **0.089** | **0.035** | **0.26** |
+| [GLOBE](https://arxiv.org/abs/2511.15856) (values from the paper) | **0.024** | **0.015** | <ins>0.050</ins> | – | <ins>0.189</ins> | – | – |
+| [MARIO](https://arxiv.org/abs/2505.14704) (trained model of the authors, our evaluation) | 0.139 | 0.124 | 0.288 | <ins>0.525</ins> | 1.89 | <ins>0.127</ins> | <ins>0.52</ins> |
 | MLP of the [AirfRANS paper](https://arxiv.org/abs/2212.07564) (values from the paper) | 2.32 | 1.81 | 4.25 | 6.20 | 12.1 | 0.200 | 4.54 |
 
 - Our best model is better than MARIO for all values in the table. The comparison is not fully equal: our model gets a potential flow solution as an input, MARIO does not.
 - Our best model has a lower error than GLOBE for the pressure (field and surface). GLOBE is about 2 times better for the velocity. Its paper does not give νt, CL and CD.
-- The weight decay acts on the second network only (0.05). It gives the lowest validation loss of all our models (0.00536, without weight decay 0.00540) and less overfitting.
-  This difference is small, and we have only one seed with weight decay. CD is worse with weight decay (0.26 instead of 0.18). On the validation set, p and νt are also worse.
 - All models in the table use the 200 training cases of the task `scarce`. The training cost is very different: GLOBE used 32 H100 GPUs, our model uses one T4 GPU.
-- For our models, the table shows one training run (seed 1). We selected it with the validation set.
-  The model with the panel method and without weight decay gives similar results for three seeds (0, 1, 2): ux 0.065, 0.056, 0.049, p 0.067, 0.060, 0.048 (×10⁻²), and CD 0.19, 0.18, 0.19.
-  Without the panel method, the result depends much more on the seed: p is 0.97, 0.36 and 0.73 (×10⁻²).
-- CD from the predicted field is the most difficult value. The models with the panel method are the first with a positive R² of CD: 0.24 with weight decay, and 0.39, 0.29 and 0.52 for the three seeds without it. The R² is negative for our other models and for MARIO.
-- If only CD and CL are necessary, the corrected NeuralFoil values are much better (R² of CD: 0.998), see below.
+- If only CD and CL are necessary, NeuralFoil with our correction is much better (CD error 0.003), [see below](#cd-and-cl-without-the-flow-field).
+
+### The improvements over time
+
+Each row adds its changes to the model of the row above. All rows show one training run with 1600 epochs (step 1: seed 0, steps 2 to 5: seed 1).
+
+| Step | Model | ux (×10⁻²) | uy (×10⁻²) | p (×10⁻²) | νt (×10⁻²) | p on the surface (×10⁻²) | CL | CD |
+|---|---|---|---|---|---|---|---|---|
+| 1 | Our first MLP (layout of the AirfRANS paper) | 2.78 | 2.07 | 4.42 | 4.38 | 12.1 | 0.292 | 7.58 |
+| 2 | + U∞ normalization, log10(distance), GELU and width 128 (our baseline) | 0.343 | 0.277 | 0.875 | 1.54 | 3.89 | 0.076 | 0.45 |
+| 3 | + second network | 0.113 | 0.125 | 0.358 | 0.799 | 2.09 | 0.067 | 0.32 |
+| 4 | + panel method | <ins>0.056</ins> | <ins>0.054</ins> | <ins>0.060</ins> | **0.451** | <ins>0.160</ins> | <ins>0.039</ins> | **0.18** |
+| 5 | + weight decay in the second network (our best model) | **0.037** | **0.033** | **0.030** | <ins>0.470</ins> | **0.089** | **0.035** | <ins>0.26</ins> |
+
+- **Step 1:** the targets have only the standard normalization (mean and standard deviation), and the model has 64 neurons per layer and the ReLU activation. The errors are similar to the MLP of the paper.
+- **Step 2:** the velocity and νt are divided by the inlet speed U∞, and p by U∞². Thus, cases with different speeds become similar.
+  The input log10(distance) lets the model separate the nodes very near the surface. This corrects the friction. With all changes of this step, the CD error decreases from 7.58 to 0.45.
+- **Step 3:** the second network adapts the main network to the shape and the inlet velocity of each case. The result depends on the seed: p is 0.97, 0.36 and 0.73 (×10⁻²) for the seeds 0, 1 and 2.
+- **Step 4:** the potential flow is a first approximation of the flow. The result is similar for the seeds 0, 1 and 2: p is 0.067, 0.060 and 0.048 (×10⁻²), and CD is 0.19, 0.18 and 0.19.
+  The models with the panel method are the first with a positive R² of CD: 0.39, 0.29 and 0.52 for the three seeds, and 0.24 with weight decay.
+- **Step 5:** the weight decay (0.05) gives the lowest validation loss of all our models (0.00536, without weight decay 0.00540) and less overfitting.
+  This difference is small, and we have only one seed with weight decay. CD is worse than in step 4. On the validation set, p and νt are also worse.
 
 ## The best model
 
