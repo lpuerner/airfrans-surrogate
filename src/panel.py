@@ -1,6 +1,6 @@
 """Calculate the potential flow of each case with a panel method (Hess and Smith) and the momentum thickness of the boundary layer.
 
-The options --panel and --boundary-layer of src/train.py use the result.
+The options --panel, --boundary-layer, --body and --panel-correction of src/train.py use the result.
 
 Usage: python src/panel.py [--task scarce]     python src/panel.py --check (compare with exact solutions)
 Each line of the surface mesh is one panel (about 1000). Each panel has its own source strength, and all panels have the same vortex strength.
@@ -10,7 +10,8 @@ The momentum thickness theta of the boundary layer comes from an integral method
 theta = (0.016 * (nu / ue)^(1/4) * ue^-4 * integral of ue^4 ds)^(4/5), with ue = speed of the potential flow, and s = distance from the stagnation point.
 The script needs data/processed/surface/ (src/prepare_surface.py, or the file <task>_eval.tar) and uses the GPU if there is one.
 Output: data/processed/panel/<case>.npz with nodes (n, 3) = ux / U_inf, uy / U_inf, p / U_inf^2, the lift coefficient cl,
-layer (n, 2) = log10(theta) and ue / U_inf at the nearest surface node, and theta_te (2) = log10(theta) at the trailing edge, upper and lower side (theta in m).
+layer (n, 2) = log10(theta) and ue / U_inf at the nearest surface node, and theta_te (2) = log10(theta) at the trailing edge, upper and lower side (theta in m),
+body (n, 4) = body-fitted coordinates, see body_coordinates(), and parts (88, 12) = parts of the surface and of the wake, see flow_parts().
 The script does not calculate a case again if its file is complete.
 """
 import argparse
@@ -20,7 +21,7 @@ import numpy as np
 import torch
 from scipy.spatial import cKDTree
 
-from data import NU, PROCESSED, TASKS, case_params, load_case, load_splits
+from data import NU, PROCESSED, TASKS, case_params, load_case, load_splits, surface_direction, surface_loop
 
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
 
@@ -77,21 +78,6 @@ def velocity(solution, q, chunk=4000):
     return torch.cat(out).cpu().numpy()
 
 
-def surface_loop(points, lines):
-    """Return the numbers of the surface nodes along the closed surface, clockwise. The first node is also the last."""
-    nb = [[] for _ in points]
-    for i, j in lines:
-        nb[i].append(j)
-        nb[j].append(i)
-    assert all(len(v) == 2 for v in nb), "the surface is not one closed line"
-    loop = [0, nb[0][0]]
-    while loop[-1] != 0:
-        loop.append(nb[loop[-1]][int(nb[loop[-1]][0] == loop[-2])])
-    assert len(loop) == len(points) + 1, "the surface is not one closed line"
-    x, y = points[loop].T
-    return loop if (x[:-1] * y[1:] - x[1:] * y[:-1]).sum() < 0 else loop[::-1]
-
-
 def momentum_thickness(ue, ds, u_inf):
     """Return theta in m at the end of each panel. ue: speed / U_inf of the panels from the stagnation point to the trailing edge, ds: their length in m."""
     ue = np.maximum(ue, 0.05)  # The speed is 0 at the stagnation point.
@@ -120,6 +106,71 @@ def boundary_layer(points, speed, u_inf):
     return theta, np.array(end)
 
 
+def wake_line(solution, points):
+    """Return the streamline of the potential flow from 2 mm behind the trailing edge to x = 4.05 m."""
+    def direction(z):
+        v = velocity(solution, z[None])[0].astype(float)
+        return v / np.linalg.norm(v)
+
+    line, step = [points[points[:, 0].argmax()] + [0.002, 0]], 0.04
+    while line[-1][0] < 4.05:
+        z = line[-1]
+        line.append(z + step * direction(z + step / 2 * direction(z)))
+        assert len(line) < 200, "the wake line does not reach the end of the domain"
+    return np.array(line)
+
+
+def body_coordinates(x, points, speed, solution):
+    """Return 4 values for each node that describe its position relative to the airfoil and its wake.
+
+    0: distance along the surface in m from the stagnation point to the nearest surface node, upper side positive, lower side negative, trailing edge 0.
+    1, 2: direction from the surface to the node (surface_direction).
+    3: sign(w) * log10(1 + |w| / 3 mm). w is the vertical distance from the wake line behind the trailing edge, and the distance from the surface elsewhere (lower side negative).
+    """
+    te = int(points[:-1, 0].argmax())
+    loop, v = np.roll(points[:-1], -te, 0), np.roll(speed, -te)  # From the trailing edge: lower side, leading edge, upper side.
+    s = np.append(0, np.cumsum(np.linalg.norm(np.diff(loop, axis=0), axis=1)))
+    front = np.where((v[:-1] < 0) & (v[1:] >= 0) & (loop[1:, 0] < 0.5))[0]
+    assert len(front) == 1, f"{len(front)} stagnation points"
+    nearest = cKDTree(loop).query(x[:, :2])[1]
+    s = s - s[front[0] + 1]
+    s[0] = 0
+    line = wake_line(solution, points)
+    w = np.where(x[:, 0] > line[0, 0], x[:, 1] - np.interp(x[:, 0], *line.T), np.sign(s[nearest]) * x[:, 4])
+    return np.column_stack([s[nearest], surface_direction(x), np.sign(w) * np.log10(1 + np.abs(w) / 0.003)]).astype(np.float32)
+
+
+def flow_parts(points, speed, theta, theta_te, solution):
+    """Divide the surface into 64 parts and the wake into 24 parts for the learned correction (--panel-correction). Return (88, 12).
+
+    0 to 3: start and end point of the part. 4: 1 for the wake. 5: speed / U_inf of the potential flow. 6: log10(theta) + 3.
+    7, 8: center of the part. 9: log10(length) + 2. 10, 11: 1 for the lower side, 1 for the upper side.
+    The parts of the surface go clockwise from the trailing edge, thus their left side is outside. The parts of the wake go downstream.
+    """
+    te = int(points[:-1, 0].argmax())
+    loop = np.roll(points[:-1], -te, 0)
+    loop = np.vstack([loop, loop[:1]])
+    s = np.append(0, np.cumsum(np.linalg.norm(np.diff(loop, axis=0), axis=1)))
+    nose = s[loop[:, 0].argmin()]
+    c = (1 - np.cos(np.linspace(0, np.pi, 33))) / 2  # Short parts at the leading edge and at the trailing edge.
+    ends = np.concatenate([nose * c[:-1], nose + (s[-1] - nose) * c])
+    mid, smid = (ends[1:] + ends[:-1]) / 2, (s[1:] + s[:-1]) / 2
+    a = np.column_stack([np.interp(ends, s, loop[:, k]) for k in (0, 1)])
+    ue, th = (np.interp(mid, smid, np.roll(v, -te)) for v in (np.abs(speed), np.log10(theta)))
+    line = np.vstack([loop[:1], wake_line(solution, points)])
+    sw = np.append(0, np.cumsum(np.linalg.norm(np.diff(line, axis=0), axis=1)))
+    ew = np.append(0, np.geomspace(0.005, sw[-1], 24))
+    w = np.column_stack([np.interp(ew, sw, line[:, k]) for k in (0, 1)])
+    uw = np.linalg.norm(velocity(solution, (w[1:] + w[:-1]) / 2 + [0, 1e-5]), axis=1)
+    start, end = np.vstack([a[:-1], w[:-1]]), np.vstack([a[1:], w[1:]])
+    wake = np.repeat([0.0, 1.0], [64, 24])
+    lower, upper = np.repeat([1.0, 0.0], [32, 56]), np.repeat([0.0, 1.0, 0.0], [32, 32, 24])
+    out = np.column_stack([start, end, wake, np.append(ue, uw), np.append(th, np.full(24, np.log10(theta_te.sum()))) + 3, (start + end) / 2,
+                           np.log10(np.linalg.norm(end - start, axis=1)) + 2, lower, upper]).astype(np.float32)
+    assert np.isfinite(out).all()
+    return out
+
+
 def case_flow(name):
     """Return the values of one case, see the output above."""
     x, _, surf = load_case(name)
@@ -141,16 +192,18 @@ def case_flow(name):
     nearest = cKDTree(points[:-1]).query(x[:, :2])[1]
     at_node = np.column_stack([np.log10((theta + np.roll(theta, 1)) / 2), np.linalg.norm(v[ids], axis=1)])
     layer = at_node[nearest].astype(np.float32)
-    assert np.isfinite(layer).all() and np.isfinite(theta_te).all(), name
-    return {"nodes": nodes, "cl": np.float32(cl), "layer": layer, "theta_te": np.log10(theta_te).astype(np.float32)}  # The chord is 1 m.
+    body = body_coordinates(x, points, speed.cpu().numpy(), solution)
+    assert np.isfinite(layer).all() and np.isfinite(theta_te).all() and np.isfinite(body).all(), name
+    return {"nodes": nodes, "cl": np.float32(cl), "layer": layer, "theta_te": np.log10(theta_te).astype(np.float32), "body": body,
+            "parts": flow_parts(points, speed.cpu().numpy(), theta, theta_te, solution)}  # The chord is 1 m.
 
 
 def complete(path):
-    """Return True if the file exists and has all values. Old files do not have the boundary layer."""
+    """Return True if the file exists and has all values. Old files do not have the parts for the learned correction."""
     if not path.exists():
         return False
     with np.load(path) as d:
-        return "theta_te" in d
+        return "parts" in d
 
 
 def check():

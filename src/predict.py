@@ -3,12 +3,15 @@ import json
 
 import torch
 
-from data import load_panel, load_stats, model_inputs, target_scale
+from data import load_panel, load_parts, load_stats, model_inputs, target_scale
 from model import build_model
 
 
 def load_predictor(run_dir):
-    """Return (predict, checkpoint name, config). predict(name, inputs) gives ux, uy, p, nut of all nodes of one case."""
+    """Return (predict, checkpoint name, config). predict(name, inputs) gives ux, uy, p, nut of all nodes of one case.
+
+    If the run has extra targets, predict(name, inputs, extra=True) gives (the 4 fields, the extra targets of forces.extra_targets).
+    """
     cfg = json.loads((run_dir / "config.json").read_text())
     if cfg.get("model") == "mario":
         from mario import load_mario
@@ -22,10 +25,12 @@ def load_predictor(run_dir):
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model.double().eval().to(dev)  # float32 gives large rounding errors in batch norm if the values of a layer are almost constant.
 
-    def predict(name, x):
+    def predict(name, x, extra=False):
         x = model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False), cfg.get("direction", False),
-                         load_panel(name, cfg.get("boundary_layer", False)) if cfg.get("panel") else None)
+                         load_panel(name, cfg.get("boundary_layer", False), cfg.get("body", False), cfg.get("neuralfoil", False)) if cfg.get("panel") else None)
+        parts = torch.from_numpy(load_parts(name)).to(dev).double() if cfg.get("panel_correction") else None
         with torch.no_grad():
-            raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"]).to(dev).double()).cpu().numpy()
-        return (raw * std + mean) * target_scale(name, scale)
+            raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"]).to(dev).double(), parts).cpu().numpy()
+        fields = (raw[:, :4] * std + mean) * target_scale(name, scale)
+        return (fields, raw[:, 4:] * st["std_extra"] + st["mean_extra"]) if extra else fields
     return predict, checkpoint, cfg

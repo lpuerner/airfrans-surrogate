@@ -52,15 +52,18 @@ def main():
     ref = load_reference_forces()
     bins = np.logspace(-6, -1, 21)  # Distance from the surface in m.
     count, speed = np.zeros(20), np.zeros((2, 20))
-    vol, surf_err, forces, negative, ranges = [], [], [], [], {k: [np.inf, -np.inf, np.inf, -np.inf] for k in TARGETS}
+    vol, surf_err, forces, friction, negative, ranges = [], [], [], [], [], {k: [np.inf, -np.inf, np.inf, -np.inf] for k in TARGETS}
     for n, c in enumerate(names):
         x, y, s = load_case(c)
         pred = predict(c, x)  # Physical units.
+        surface = Surface(c)
+        if cfg.get("extra_targets"):
+            friction.append(surface.friction_drag(predict(c, x, extra=True)[1][:, 1:]))
         pn = (pred - st["mean_out"]) / st["std_out"]
         yn = (y - st["mean_out"]) / st["std_out"]
         vol.append(((pn[~s] - yn[~s]) ** 2).mean(0))
         surf_err.append(((pn[s] - yn[s]) ** 2).mean(0))
-        forces.append([*ref[c], *Surface(c).coefficients(pred)])
+        forces.append([*ref[c], *surface.coefficients(pred)])
         negative.append((pred[:, 3] < 0).mean())
         b = np.digitize(x[:, 4], bins) - 1
         q = ~s & (b >= 0) & (b < 20) & (x[:, 0] > 0.02) & (x[:, 0] < 0.98)
@@ -97,7 +100,7 @@ def main():
             metrics["overfitting_rate"] = round(overfitting_rate(log), 2)
     (out / f"metrics_{a.split}.json").write_text(json.dumps(metrics, indent=1))
     print(json.dumps(metrics, indent=1))
-    save_forces(out, a.split, names, np.array(forces), a.run, cfg["task"])
+    save_forces(out, a.split, names, np.array(forces), a.run, cfg["task"], np.array(friction) if friction else None)
 
     if log is None:
         return

@@ -15,8 +15,9 @@ The values of the fields are multiplied by 100: 0.056 (×10⁻²) means 0.00056.
 
 | Model | ux (×10⁻²) | uy (×10⁻²) | p (×10⁻²) | νt (×10⁻²) | p on the surface (×10⁻²) | CL | CD |
 |---|---|---|---|---|---|---|---|
-| MLP with second network and panel method (our best model) | <ins>0.056</ins> | <ins>0.054</ins> | <ins>0.060</ins> | **0.451** | **0.160** | **0.039** | **0.18** |
-| MLP with second network | 0.113 | 0.125 | 0.358 | 0.799 | 2.09 | <ins>0.067</ins> | <ins>0.32</ins> |
+| MLP with second network and panel method (our best model) | <ins>0.056</ins> | <ins>0.054</ins> | <ins>0.060</ins> | **0.451** | **0.160** | <ins>0.039</ins> | <ins>0.18</ins> |
+| NeuralFoil with our correction (only CD and CL, no flow field) | – | – | – | – | – | **0.004** | **0.003** |
+| MLP with second network | 0.113 | 0.125 | 0.358 | 0.799 | 2.09 | 0.067 | 0.32 |
 | MLP (our baseline) | 0.343 | 0.277 | 0.875 | 1.54 | 3.89 | 0.076 | 0.45 |
 | [MARIO](https://arxiv.org/abs/2505.14704) (trained model of the authors, our evaluation) | 0.139 | 0.124 | 0.288 | <ins>0.525</ins> | 1.89 | 0.127 | 0.52 |
 | [GLOBE](https://arxiv.org/abs/2511.15856) (values from the paper) | **0.024** | **0.015** | **0.050** | – | <ins>0.189</ins> | – | – |
@@ -25,9 +26,11 @@ The values of the fields are multiplied by 100: 0.056 (×10⁻²) means 0.00056.
 - Our best model is better than MARIO for all values in the table. The comparison is not fully equal: our model gets a potential flow solution as an input, MARIO does not.
 - Our best model is near GLOBE for the pressure. GLOBE is 2 to 4 times better for the velocity. Its paper does not give νt, CL and CD.
 - All models in the table use the 200 training cases of the task `scarce`. The training cost is very different: GLOBE used 32 H100 GPUs, our model uses one T4 GPU.
-- For our models, the table shows one training run (seed 1). We selected the best model with the validation set. The runs of the best model with other seeds are not done.
-  The result of the model without the panel method depends on the seed: the error of p is 0.97, 0.36 and 0.73 (×10⁻²) for the seeds 0, 1 and 2.
-- CD is the most difficult value. Our best model is the first with a positive R² of CD (0.29). The R² is negative for our other models and for MARIO.
+- For our models, the table shows one training run (seed 1). We selected it with the validation set.
+  The result of our best model is similar for three seeds (0, 1, 2): ux 0.065, 0.056, 0.049, p 0.067, 0.060, 0.048 (×10⁻²), and CD 0.19, 0.18, 0.19.
+  Without the panel method, the result depends much more on the seed: p is 0.97, 0.36 and 0.73 (×10⁻²).
+- CD from the predicted field is the most difficult value. Our best model is the first with a positive R² of CD (0.39, 0.29 and 0.52 for the three seeds). The R² is negative for our other models and for MARIO.
+- If only CD and CL are necessary, the corrected NeuralFoil values are much better (R² of CD: 0.998), see below.
 
 ## The best model
 
@@ -43,12 +46,26 @@ The model calculates each node separately. It has about 138,000 parameters and t
 
 The targets are divided by the inlet speed U∞ (p by U∞²). One training run has 1600 epochs and takes about 2.3 h on a T4 GPU.
 
+## CD and CL without the flow field
+
+[NeuralFoil](https://github.com/peterdsharpe/NeuralFoil) is a small neural network that approximates XFOIL. Its authors trained it with about 8 million XFOIL calculations.
+It needs only the shape, the angle of attack and the Reynolds number. `src/correct_forces.py` corrects its CD and CL with a Gaussian process and the 200 training cases.
+
+| Test set, 200 cases | CD, mean relative error | CL, mean relative error |
+|---|---|---|
+| NeuralFoil without a correction | 8.0 % | 12.3 % |
+| NeuralFoil with our correction | **0.30 %** | **0.44 %** |
+
+The largest CD error of a test case is 5.2 %. This comparison is not equal to the other models, because NeuralFoil has the knowledge of many XFOIL calculations.
+
 ## Current work
 
-- Boundary layer inputs: an integral method calculates the momentum thickness of the boundary layer from the potential flow. The code is ready, the training run is not done.
-- Weight decay for the second network together with the panel method.
-- More seeds for the best model.
-- A better prediction of CD.
+We tested boundary layer inputs (momentum thickness) and weight decay for the second network. They gave no clear improvement. The next training runs are ready, each with one change of the best model:
+
+- Body-fitted coordinates: the position along the surface and the distance from the wake line.
+- Additional targets: the total pressure and the wall shear stress.
+- NeuralFoil values as inputs of the second network.
+- Learned correction of the panel method: a third network predicts extra sources and vortices on the surface and in the wake.
 
 ## Use
 
@@ -59,6 +76,8 @@ python src/reference_forces.py               # CD and CL of the reference soluti
 python src/panel.py                          # potential flow and boundary layer of each case
 python src/train.py --run my_run --epochs 1600 --scale uinf --log-dist --activation gelu --width 128 --shape --second --panel --seed 1
 python src/evaluate.py --run my_run --split test --plots 0
+python src/correct_forces.py --split test     # CD and CL without the flow field (needs scikit-learn)
 ```
 
+`results/neuralfoil.csv` contains the NeuralFoil values of all cases (`src/neuralfoil_cases.py` makes this file).
 `notebooks/colab_train.ipynb` does the training on Google Colab.

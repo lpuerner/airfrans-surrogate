@@ -1,6 +1,7 @@
 """Pointwise MLP surrogate model (default: same layout as the MLP in the code of the AirfRANS authors, about 20k parameters)."""
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 from data import case_columns
 
@@ -19,6 +20,26 @@ def mlp(sizes, act, norm=None):
     return layers + [nn.Linear(sizes[-2], sizes[-1])]  # No normalization and no activation after the last layer.
 
 
+def part_influence(xy, parts):
+    """Return the velocity at the points xy from each part with the source strength 1, along the part and normal to it: two (n, parts) tensors.
+
+    These are the formulas of src/panel.py (influence) with two changes for long parts with different strengths:
+    the velocity has a limit at the ends of a part, and the normal velocity changes smoothly across the wake.
+    """
+    a, d, wake = parts[:, :2], parts[:, 2:4] - parts[:, :2], parts[:, 4] > 0
+    length = d.norm(dim=1)
+    t = d / length[:, None]
+    n = torch.stack([-t[:, 1], t[:, 0]], 1)
+    along, up = xy @ t.T - (a * t).sum(1), xy @ n.T - (a * n).sum(1)
+    # All nodes are outside of the airfoil, but a straight part can be a little outside of a concave surface.
+    near = ~wake & (along > 0) & (along < length) & (up.abs() < 0.02 * length)
+    up = torch.where(near, up.abs() + 1e-9, up)
+    e = (0.1 * length) ** 2
+    u = torch.log((along ** 2 + up ** 2 + e) / ((along - length) ** 2 + up ** 2 + e)) / (4 * torch.pi)
+    w = (torch.atan2(up, along - length) - torch.atan2(up, along)) / (2 * torch.pi)
+    return u, torch.where(wake, w * up.abs() / (up ** 2 + 0.01 ** 2).sqrt(), w)
+
+
 class PointwiseMLP(nn.Module):
     """Encoder 7-w-w-w/8, MLP w/8-w-w-w-w/8 with normalization, decoder w/8-w-w-4. The paper uses w = 64 and ReLU.
 
@@ -33,10 +54,15 @@ class PointwiseMLP(nn.Module):
 
     fourier_cols, fourier_sigma: add sin(2 pi B v) and cos(2 pi B v) of these normalized inputs v to the inputs (idea of MARIO).
     B: 64 random frequency vectors (normal distribution with the standard deviation fourier_sigma). The training does not change them.
+
+    correction: column of the potential flow (ux, uy, p) in the inputs, only with case_cols. A third network reads the values of each part of the surface
+    and of the wake (parts of src/panel.py) and the values of the case. It gives one source strength and one vortex strength for each part.
+    The formulas of the panel method give the extra velocity and the change of p at each node: 3 more inputs of the main network. They are 0 at the start.
+    Set in_mean and in_std (statistics of the inputs), because the formulas need the position in m.
     """
 
     def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu", case_cols=None, second_width=32,
-                 fourier_cols=None, fourier_sigma=1.0):
+                 fourier_cols=None, fourier_sigma=1.0, correction=None):
         super().__init__()
         w, z, act = width, width // 8, ACTIVATIONS[activation]
         self.case_cols = case_cols
@@ -44,7 +70,11 @@ class PointwiseMLP(nn.Module):
         self.fourier_cols = fourier_cols
         if fourier_cols:
             self.register_buffer("frequencies", fourier_sigma * torch.randn(len(fourier_cols), 64))
-        n_in = len(self.node_cols) + (128 if fourier_cols else 0)
+        self.correction = correction
+        if correction:
+            self.register_buffer("in_mean", torch.zeros(n_in))
+            self.register_buffer("in_std", torch.ones(n_in))
+        n_in = len(self.node_cols) + (128 if fourier_cols else 0) + (3 if correction else 0)
         self.net = nn.Sequential(
             *mlp([n_in, w, w, z], act),
             *mlp([z, w, w, w, z], act, norm=norm),
@@ -56,9 +86,35 @@ class PointwiseMLP(nn.Module):
             self.second = nn.Sequential(*mlp([len(case_cols), second_width, second_width, 2 * w * self.hidden], act))
             nn.init.zeros_(self.second[-1].weight)
             nn.init.zeros_(self.second[-1].bias)
+        if correction:
+            self.strength = nn.Sequential(*mlp([7 + len(case_cols), 64, 64, 2], act))
+            nn.init.zeros_(self.strength[-1].weight)
+            nn.init.zeros_(self.strength[-1].bias)
 
-    def forward(self, x):
+    def strengths(self, x, parts):
+        """Return the source strength and the vortex strength of each part, divided by U_inf.
+
+        The limit is 0.1: the displacement of a boundary layer needs about 0.05. Without a limit, the training gave values above 1.
+        """
+        return 0.1 * torch.tanh(self.strength(torch.cat([parts[:, 5:], x[:1, self.case_cols].expand(len(parts), -1)], 1)))
+
+    def extra_flow(self, x, parts):
+        """Return the normalized change of ux, uy and p of the potential flow from the learned strengths."""
+        with torch.no_grad():
+            u, w = part_influence(x[:, :2] * self.in_std[:2] + self.in_mean[:2], parts)
+        source, vortex = self.strengths(x, parts).T
+        t = F.normalize(parts[:, 2:4] - parts[:, :2], dim=1)
+        n = torch.stack([-t[:, 1], t[:, 0]], 1)
+        dv = u @ (source[:, None] * t - vortex[:, None] * n) + w @ (vortex[:, None] * t + source[:, None] * n)
+        c = slice(self.correction, self.correction + 2)
+        v = x[:, c] * self.in_std[c] + self.in_mean[c]
+        dp = -(v * dv).sum(1, keepdim=True) - 0.5 * (dv ** 2).sum(1, keepdim=True)  # Bernoulli equation.
+        return torch.cat([dv, dp], 1) / self.in_std[self.correction:self.correction + 3]
+
+    def forward(self, x, parts=None):
         h = x[:, self.node_cols]
+        if self.correction:
+            h = torch.cat([h, self.extra_flow(x, parts)], 1)
         if self.fourier_cols:
             angle = 2 * torch.pi * x[:, self.fourier_cols] @ self.frequencies
             h = torch.cat([h, angle.sin(), angle.cos()], 1)
@@ -75,11 +131,12 @@ class PointwiseMLP(nn.Module):
 
 def build_model(cfg, n_in):
     """Make the model from the config of a run. Old configs do not have all options."""
-    cols = case_columns(n_in, cfg.get("shape", False), cfg.get("panel", False), cfg.get("boundary_layer", False))
+    cols = case_columns(n_in, cfg.get("shape", False), cfg.get("panel", False), cfg.get("boundary_layer", False), cfg.get("neuralfoil", False))
     sigma = cfg.get("fourier", 0.0)
-    return PointwiseMLP(n_in=n_in, norm=cfg["norm"], width=cfg.get("width", 64), activation=cfg.get("activation", "relu"),
+    return PointwiseMLP(n_in=n_in, n_out=7 if cfg.get("extra_targets") else 4, norm=cfg["norm"], width=cfg.get("width", 64), activation=cfg.get("activation", "relu"),
                         case_cols=cols if cfg.get("second") else None,
-                        fourier_cols=[i for i in range(n_in) if i not in cols] if sigma else None, fourier_sigma=sigma)
+                        fourier_cols=[i for i in range(n_in) if i not in cols] if sigma else None, fourier_sigma=sigma,
+                        correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None)
 
 
 if __name__ == "__main__":  # Self-check of the second network and of the Fourier features.
@@ -99,5 +156,21 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
     assert p.node_cols == [0, 1, 4, 5, 6, 7, 8, 9, 10] and p.case_cols == [2, 3, *range(11, 18)]
     b = build_model({"norm": "batch", "width": 128, "activation": "gelu", "shape": True, "second": True, "panel": True, "boundary_layer": True}, 22)
     assert b.node_cols == [0, 1, *range(4, 13)] and b.case_cols == [2, 3, *range(13, 22)]
+    c = build_model({"norm": "batch", "width": 128, "activation": "gelu", "shape": True, "second": True, "panel": True, "body": True}, 22)
+    assert c.node_cols == [0, 1, *range(4, 15)] and c.case_cols == [2, 3, *range(15, 22)]
+    e = build_model({"norm": "batch", "width": 128, "activation": "gelu", "shape": True, "second": True, "panel": True, "neuralfoil": True}, 22)
+    assert e.node_cols == [0, 1, *range(4, 11)] and e.case_cols == [2, 3, *range(11, 22)]
+    # A circle of parts with the source strength 1 gives the velocity 1 / r outside (radius 1). With the vortex strength 1 it turns clockwise. The check uses 0.05.
+    g = build_model({"norm": "batch", "width": 128, "activation": "gelu", "log_dist": True, "shape": True, "second": True, "panel": True, "panel_correction": True}, 18)
+    z = -torch.linspace(0, 2 * torch.pi, 201)
+    z = torch.stack([z.cos(), z.sin()], 1)
+    parts = torch.cat([z[:-1], z[1:], torch.zeros(200, 8)], 1)
+    q = torch.zeros(3, 18)
+    q[:, :2], q[:, 8] = torch.tensor([[2.0, 0], [0, 3], [-1.5, 0]]), 1.0
+    assert (g.extra_flow(q, parts) == 0).all()
+    for k, exact in ((0, [[0.5, 0], [0, 1 / 3], [-1 / 1.5, 0]]), (1, [[0, -0.5], [1 / 3, 0], [0, 1 / 1.5]])):
+        g.strength[-1].bias.data = torch.atanh(torch.tensor(0.5)) * torch.eye(2)[k]  # Strength 0.05.
+        dv, exact = g.extra_flow(q, parts), 0.05 * torch.tensor(exact)
+        assert (dv[:, :2] - exact).abs().max() < 1e-4 and (dv[:, 2] + exact[:, 0] + 0.5 * (exact ** 2).sum(1)).abs().max() < 2e-4, (k, dv)
     assert "frequencies" in f.state_dict() and not f.frequencies.requires_grad
     print("ok,", sum(p.numel() for p in model.parameters()), "parameters with the second network,", sum(p.numel() for p in f.parameters()), "with Fourier features")

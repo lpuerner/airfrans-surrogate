@@ -33,15 +33,33 @@ class Surface:
         p = case_params(name)
         self.q, self.aoa = 0.5 * p["U"] ** 2, np.radians(p["aoa"])
 
-    def coefficients(self, fields):
-        """Return CD from the pressure, CD from the friction, and CL. fields: ux, uy, p, ... of the processed nodes."""
-        f = np.asarray(fields[self.ids, :3], float)
+    def stress(self, f):
+        """Return the viscous stress tensor at the surface nodes. f: ux, uy, ... of the nodes of the cells."""
         u = np.column_stack([f[:, :2], np.zeros(len(f))])
         u[self.to_sub] = 0.0  # No-slip condition.
         self.sub.point_data["u"] = u
         g = self.sub.compute_derivative(scalars="u", gradient="g").point_data["g"].reshape(-1, 3, 3)[self.to_sub, :2, :2]
-        p = f[self.to_sub, 2]
-        tau = NU * (g + g.transpose(0, 2, 1))
+        return NU * (g + g.transpose(0, 2, 1))
+
+    def wall_shear(self, fields):
+        """Return (numbers of the surface nodes in the processed file, wall shear stress / (0.5 U_inf^2) in x and y at these nodes)."""
+        normal = np.zeros((len(self.to_sub), 2))
+        for end in self.lines.T:  # Normal of a node: mean of its two lines.
+            np.add.at(normal, end, self.normal)
+        normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+        tau = self.stress(np.asarray(fields[self.ids, :2], float))
+        return self.ids[self.to_sub], np.einsum("nij,nj->ni", tau, normal) / self.q
+
+    def friction_drag(self, wall_shear):
+        """Return CD from the friction. wall_shear: the values of all processed nodes, same unit as in wall_shear()."""
+        w = wall_shear[self.ids[self.to_sub]]
+        f = ((w[self.lines[:, 0]] + w[self.lines[:, 1]]) / 2 * self.length[:, None]).sum(0)
+        return f @ [np.cos(self.aoa), np.sin(self.aoa)]
+
+    def coefficients(self, fields):
+        """Return CD from the pressure, CD from the friction, and CL. fields: ux, uy, p, ... of the processed nodes."""
+        f = np.asarray(fields[self.ids, :3], float)
+        p, tau = f[self.to_sub, 2], self.stress(f)
         mid = lambda v: 0.5 * (v[self.lines[:, 0]] + v[self.lines[:, 1]])  # noqa: E731  Node values -> line centers.
         dl = self.length[:, None]
         pressure = (-mid(p)[:, None] * self.normal * dl).sum(0) / self.q
@@ -50,19 +68,37 @@ class Surface:
         return pressure @ drag, friction @ drag, (pressure + friction) @ lift
 
 
+def extra_targets(name, y):
+    """Return the extra targets of all nodes of one case, calculated from its 4 fields y: (n, 3).
+
+    0: total pressure / U_inf^2. 1, 2: wall shear stress / (0.5 U_inf^2) in x and y, 0 at the nodes that are not on the surface.
+    """
+    out = np.zeros((len(y), 3), np.float32)
+    out[:, 0] = (y[:, 2] + 0.5 * (y[:, :2] ** 2).sum(1)) / case_params(name)["U"] ** 2
+    nodes, w = Surface(name).wall_shear(y)
+    out[nodes, 1:] = w
+    return out
+
+
 def scores(ref, pred):
     return {"rel_error": float(np.mean(np.abs((pred - ref) / ref))), "median_rel_error": float(np.median(np.abs((pred - ref) / ref))),
             "spearman": float(spearmanr(ref, pred)[0]), "r2": float(1 - ((pred - ref) ** 2).sum() / ((ref - ref.mean()) ** 2).sum())}
 
 
-def save_forces(out, split, names, v, run, task):
-    """Save the table, the metrics and the plot of CD and CL. v: one row per case, 3 reference values and 3 predictions."""
+def save_forces(out, split, names, v, run, task, friction=None):
+    """Save the table, the metrics and the plot of CD and CL. v: one row per case, 3 reference values and 3 predictions.
+
+    friction: CD from the friction, from the wall shear stress that the model predicts directly (only with --extra-targets).
+    """
     assert np.isfinite(v).all()
     np.savetxt(out / f"forces_{split}.csv", np.column_stack([names, v.round(6)]), fmt="%s", delimiter=",", comments="",
                header="case,cd_pressure_ref,cd_friction_ref,cl_ref,cd_pressure_pred,cd_friction_pred,cl_pred")
     cd, cl = (v[:, 0] + v[:, 1], v[:, 3] + v[:, 4]), (v[:, 2], v[:, 5])
     res = {"split": split, "cases": len(names), "cd": scores(*cd), "cl": scores(*cl),
            "cd_pressure": scores(v[:, 0], v[:, 3]), "cd_friction": scores(v[:, 1], v[:, 4])}
+    if friction is not None:
+        res["cd_friction_direct"] = scores(v[:, 1], friction)
+        res["cd_direct"] = scores(cd[0], v[:, 3] + friction)
     if task == "scarce":
         res["paper_mlp_scarce_test"] = PAPER_MLP_SCARCE
     (out / f"forces_{split}.json").write_text(json.dumps(res, indent=1))

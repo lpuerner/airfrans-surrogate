@@ -7,6 +7,7 @@ from scipy.spatial import cKDTree
 
 RAW = Path("data/raw/AirfRANS")
 PROCESSED = Path("data/processed")
+NEURALFOIL = Path("results/neuralfoil.csv")
 INPUTS = ["x", "y", "uinf_x", "uinf_y", "dist", "nx", "ny"]
 TARGETS = ["ux", "uy", "p", "nut"]
 TASKS = ["scarce", "reynolds", "aoa"]
@@ -60,21 +61,56 @@ def surface_direction(x):
     return (v / np.linalg.norm(v, axis=1, keepdims=True)).astype(np.float32)
 
 
-def load_panel(name, layer=False):
+def surface_loop(points, lines):
+    """Return the numbers of the surface nodes along the closed surface, clockwise. The first node is also the last."""
+    nb = [[] for _ in points]
+    for i, j in lines:
+        nb[i].append(j)
+        nb[j].append(i)
+    assert all(len(v) == 2 for v in nb), "the surface is not one closed line"
+    loop = [0, nb[0][0]]
+    while loop[-1] != 0:
+        loop.append(nb[loop[-1]][int(nb[loop[-1]][0] == loop[-2])])
+    assert len(loop) == len(points) + 1, "the surface is not one closed line"
+    x, y = points[loop].T
+    return loop if (x[:-1] * y[1:] - x[1:] * y[:-1]).sum() < 0 else loop[::-1]
+
+
+def load_neuralfoil(name):
+    """Return the values of NeuralFoil for one case: CL, log10(CD), log10(H) near the trailing edge on the upper and on the lower side."""
+    if not NEURALFOIL.exists():
+        raise FileNotFoundError(f"{NEURALFOIL} does not exist. Run: python src/neuralfoil_cases.py")
+    for line in NEURALFOIL.read_text().splitlines()[1:]:
+        case, cl, cd, upper, lower, _ = line.split(",")
+        if case == name:
+            return np.array([float(cl), *np.log10(np.maximum([float(cd), float(upper), float(lower)], [1e-4, 1, 1]))], np.float32)
+    raise KeyError(f"{NEURALFOIL} does not have the case {name}")
+
+
+def load_parts(name):
+    """Return the parts of the surface and of the wake of one case, see flow_parts in src/panel.py."""
+    with np.load(PROCESSED / "panel" / f"{name}.npz") as d:
+        if "parts" not in d:
+            raise KeyError(f"the panel file of {name} is from an old version. Run: python src/panel.py")
+        return d["parts"]
+
+
+def load_panel(name, layer=False, body=False, neuralfoil=False):
     """Return the result of src/panel.py: (values at the nodes, values of the case).
 
     The potential flow: ux / U_inf, uy / U_inf, p / U_inf^2 at the nodes, and CL of the case.
     layer: add log10(theta) and the speed at the nearest surface node, and log10(theta) at the trailing edge, upper and lower side.
+    body: add the 4 body-fitted coordinates of src/panel.py at the nodes.
+    neuralfoil: add the 4 values of load_neuralfoil to the values of the case.
     """
     path = PROCESSED / "panel" / f"{name}.npz"
     if not path.exists():
         raise FileNotFoundError(f"{path} does not exist. Run: python src/panel.py")
     d = np.load(path)
-    if not layer:
-        return d["nodes"], d["cl"].reshape(1)
-    if "theta_te" not in d:
-        raise KeyError(f"{path} does not have the boundary layer. Run: python src/panel.py")
-    return np.column_stack([d["nodes"], d["layer"]]), np.append(d["cl"], d["theta_te"])
+    if (layer and "layer" not in d) or (body and "body" not in d):
+        raise KeyError(f"{path} is from an old version. Run: python src/panel.py")
+    nodes = [d["nodes"]] + ([d["layer"]] if layer else []) + ([d["body"]] if body else [])
+    return np.column_stack(nodes), np.concatenate([[d["cl"]], d["theta_te"] if layer else [], load_neuralfoil(name) if neuralfoil else []])
 
 
 def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
@@ -97,9 +133,9 @@ def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
     return np.column_stack([x, *extra]) if extra else x
 
 
-def case_columns(n_in, shape, panel=False, layer=False):
-    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs, the CL and the 2 theta of the panel method."""
-    return [2, 3] + list(range(n_in - 6 * shape - panel - 2 * layer, n_in))
+def case_columns(n_in, shape, panel=False, layer=False, neuralfoil=False):
+    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs, the CL and the 2 theta of the panel method and the 4 values of NeuralFoil."""
+    return [2, 3] + list(range(n_in - 6 * shape - panel - 2 * layer - 4 * neuralfoil, n_in))
 
 
 def overfitting_rate(log):
