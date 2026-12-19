@@ -1,13 +1,13 @@
 """Evaluate a trained run on all nodes of the test set or the validation set: the fields, CD and CL.
 
-Usage: python src/evaluate.py --run mlp_test [--split test]
+Usage: python src/evaluate.py --run mlp_test [--split test] [--gp-p]
 The metrics agree with the code of the authors: mean over the cases of the MSE of the normalized fields,
 with the volume nodes and the surface nodes apart.
 The metrics always use the standard normalization (--scale std), so that all runs are comparable.
 The final results come from the test set (the same 200 cases as in the papers).
 CAUTION: Use --split val to select a model or an option. If you use the test set for this, its results are too good.
 The raw data is necessary only for the plots of the cases. Use --plots 0 on Google Colab.
-Output in results/runs/<run>/ (<split> = val or test):
+Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p):
 - metrics_<split>.json (with the overfitting rate: validation loss / training loss, median of the last 25 epochs), forces_<split>.{json,csv,png}: the results of all cases together, and CD and CL of each case
 - cases_<split>.csv: the error of each case. near_wall_<split>.csv: the mean speed for each distance from the surface
 - loss.png, case_<n>_{reference,prediction,error}_airfoil.png
@@ -40,10 +40,14 @@ def main():
     ap.add_argument("--split", default="test", choices=["val", "test"])
     ap.add_argument("--plots", type=int, default=2, help="number of cases to plot")
     ap.add_argument("--out", default="results/runs", help="folder of the run folders, for example the Google Drive folder")
+    ap.add_argument("--gp-p", action="store_true", help="use p of the Gaussian processes without the correction, only for a run with --gp")
     a = ap.parse_args()
     out = Path(a.out) / a.run
 
-    predict, checkpoint, cfg = load_predictor(out)
+    predict, checkpoint, cfg = load_predictor(out, a.gp_p)
+    if a.gp_p and not cfg.get("gp"):
+        ap.error("--gp-p needs a run with --gp")
+    tag = a.split + ("_gp_p" if a.gp_p else "")
     st = load_stats(out / "stats.json")
     names = load_splits(cfg["task"])[a.split]
     if not names:
@@ -81,10 +85,10 @@ def main():
             for tag, f in [("reference", y), ("prediction", pred), ("error", pred - y)]:
                 plot_fields(xy, quads, dict(zip(TARGETS, f.T)), VIEWS[1], out / f"case_{n}_{tag}_airfoil.png")
 
-    np.savetxt(out / f"cases_{a.split}.csv", np.column_stack([names, np.column_stack([vol, surf_err, negative]).round(8)]), fmt="%s", delimiter=",",
+    np.savetxt(out / f"cases_{tag}.csv", np.column_stack([names, np.column_stack([vol, surf_err, negative]).round(8)]), fmt="%s", delimiter=",",
                comments="", header="case," + ",".join(TARGETS) + "," + ",".join(f"{k}_surface" for k in TARGETS) + ",share_negative_nut")
     ok = count > 0
-    np.savetxt(out / f"near_wall_{a.split}.csv", np.column_stack([np.sqrt(bins[1:] * bins[:-1])[ok] * 1e6, (speed[:, ok] / count[ok]).T]), fmt="%.6g",
+    np.savetxt(out / f"near_wall_{tag}.csv", np.column_stack([np.sqrt(bins[1:] * bins[:-1])[ok] * 1e6, (speed[:, ok] / count[ok]).T]), fmt="%.6g",
                delimiter=",", comments="", header="distance_um,reference,prediction")
     vol, surf_err = np.mean(vol, 0), np.mean(surf_err, 0)
     metrics = {"task": cfg["task"], "checkpoint": checkpoint, "split": a.split, "cases": len(names),
@@ -98,9 +102,9 @@ def main():
         log = np.genfromtxt(out / "log.csv", delimiter=",", names=True)
         if np.isfinite(log["val_loss"]).all():  # The tasks reynolds and aoa have no validation set.
             metrics["overfitting_rate"] = round(overfitting_rate(log), 2)
-    (out / f"metrics_{a.split}.json").write_text(json.dumps(metrics, indent=1))
+    (out / f"metrics_{tag}.json").write_text(json.dumps(metrics, indent=1))
     print(json.dumps(metrics, indent=1))
-    save_forces(out, a.split, names, np.array(forces), a.run, cfg["task"], np.array(friction) if friction else None)
+    save_forces(out, a.split, names, np.array(forces), a.run, cfg["task"], np.array(friction) if friction else None, tag)
 
     if log is None:
         return

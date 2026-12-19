@@ -85,13 +85,13 @@ def scores(ref, pred):
             "spearman": float(spearmanr(ref, pred)[0]), "r2": float(1 - ((pred - ref) ** 2).sum() / ((ref - ref.mean()) ** 2).sum())}
 
 
-def save_forces(out, split, names, v, run, task, friction=None):
+def save_forces(out, split, names, v, run, task, friction=None, tag=None):
     """Save the table, the metrics and the plot of CD and CL. v: one row per case, 3 reference values and 3 predictions.
 
     friction: CD from the friction, from the wall shear stress that the model predicts directly (only with --extra-targets).
     """
     assert np.isfinite(v).all()
-    np.savetxt(out / f"forces_{split}.csv", np.column_stack([names, v.round(6)]), fmt="%s", delimiter=",", comments="",
+    np.savetxt(out / f"forces_{tag or split}.csv", np.column_stack([names, v.round(6)]), fmt="%s", delimiter=",", comments="",
                header="case,cd_pressure_ref,cd_friction_ref,cl_ref,cd_pressure_pred,cd_friction_pred,cl_pred")
     cd, cl = (v[:, 0] + v[:, 1], v[:, 3] + v[:, 4]), (v[:, 2], v[:, 5])
     res = {"split": split, "cases": len(names), "cd": scores(*cd), "cl": scores(*cl),
@@ -101,7 +101,7 @@ def save_forces(out, split, names, v, run, task, friction=None):
         res["cd_direct"] = scores(cd[0], v[:, 3] + friction)
     if task == "scarce":
         res["paper_mlp_scarce_test"] = PAPER_MLP_SCARCE
-    (out / f"forces_{split}.json").write_text(json.dumps(res, indent=1))
+    (out / f"forces_{tag or split}.json").write_text(json.dumps(res, indent=1))
     print(json.dumps(res, indent=1))
 
     label = {"val": "validation set", "test": "test set"}[split]
@@ -120,4 +120,4 @@ def save_forces(out, split, names, v, run, task, friction=None):
         ax.spines[["top", "right"]].set_visible(False)
         ax.legend(frameon=False)
     fig.suptitle(f"{run}, {label}")
-    fig.savefig(out / f"forces_{split}.png", dpi=130)
+    fig.savefig(out / f"forces_{tag or split}.png", dpi=130)

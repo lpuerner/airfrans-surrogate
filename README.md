@@ -76,12 +76,17 @@ The largest CD error of a test case is 5.2 %. This comparison is not equal to th
 
 ## Current work
 
-We tested boundary layer inputs (momentum thickness). They gave no clear improvement. The next training runs are ready, each with one change of the model with the panel method and without weight decay:
+We tested these changes of the model with the panel method (one seed each, compared on the validation set, 200 cases):
 
-- Body-fitted coordinates: the position along the surface and the distance from the wake line.
-- Additional targets: the total pressure and the wall shear stress.
-- NeuralFoil values as inputs of the second network.
-- Learned correction of the panel method: a third network predicts extra sources and vortices on the surface and in the wake.
+- NeuralFoil values as inputs of the second network: the lowest validation loss of all models (0.0045, before 0.0054).
+- Boundary layer inputs (momentum thickness): no clear improvement.
+- Additional targets (total pressure and wall shear stress): no improvement.
+- Body-fitted coordinates, and a learned correction of the panel method: clearly worse.
+
+The next training runs are ready:
+
+- **GP-MLP** (`--gp`): Gaussian processes predict a first field, and the MLP learns the remaining difference. We test it with NeuralFoil, without NeuralFoil, and without the second network. The idea for the first field comes from [MMGP](https://arxiv.org/abs/2305.12871).
+- NeuralFoil values as inputs, together with weight decay for the second network.
 
 ## Use
 
@@ -90,6 +95,7 @@ python src/prepare_data.py                   # convert the AirfRANS data in data
 python src/prepare_surface.py                # geometry of the surface for CD and CL
 python src/reference_forces.py               # CD and CL of the reference solution
 python src/panel.py                          # potential flow and boundary layer of each case
+python src/gp_field.py                       # Gaussian process fields, only for the option --gp of train.py (needs scikit-learn)
 python src/train.py --run my_run --epochs 1600 --scale uinf --log-dist --activation gelu --width 128 --shape --second --second-weight-decay 0.05 --panel --seed 1
 python src/evaluate.py --run my_run --split test --plots 0
 python src/correct_forces.py --split test     # CD and CL without the flow field (needs scikit-learn)

@@ -95,13 +95,22 @@ def load_parts(name):
         return d["parts"]
 
 
-def load_panel(name, layer=False, body=False, neuralfoil=False):
+def load_gp(name, version):
+    """Return the fields of src/gp_field.py at the nodes: ux / U_inf, uy / U_inf, p / U_inf^2, nut / U_inf. version: "gp" or "gp_no_neuralfoil"."""
+    path = PROCESSED / version / f"{name}.npy"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/gp_field.py{' --no-neuralfoil' if version != 'gp' else ''}")
+    return np.load(path)
+
+
+def load_panel(name, layer=False, body=False, neuralfoil=False, gp=""):
     """Return the result of src/panel.py: (values at the nodes, values of the case).
 
     The potential flow: ux / U_inf, uy / U_inf, p / U_inf^2 at the nodes, and CL of the case.
     layer: add log10(theta) and the speed at the nearest surface node, and log10(theta) at the trailing edge, upper and lower side.
     body: add the 4 body-fitted coordinates of src/panel.py at the nodes.
     neuralfoil: add the 4 values of load_neuralfoil to the values of the case.
+    gp: the version of load_gp. Add its 4 fields at the nodes (empty: no fields).
     """
     path = PROCESSED / "panel" / f"{name}.npz"
     if not path.exists():
@@ -109,7 +118,7 @@ def load_panel(name, layer=False, body=False, neuralfoil=False):
     d = np.load(path)
     if (layer and "layer" not in d) or (body and "body" not in d):
         raise KeyError(f"{path} is from an old version. Run: python src/panel.py")
-    nodes = [d["nodes"]] + ([d["layer"]] if layer else []) + ([d["body"]] if body else [])
+    nodes = [d["nodes"]] + ([d["layer"]] if layer else []) + ([d["body"]] if body else []) + ([load_gp(name, gp)] if gp else [])
     return np.column_stack(nodes), np.concatenate([[d["cl"]], d["theta_te"] if layer else [], load_neuralfoil(name) if neuralfoil else []])
 
 
