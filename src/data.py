@@ -8,6 +8,9 @@ from scipy.spatial import cKDTree
 RAW = Path("data/raw/AirfRANS")
 PROCESSED = Path("data/processed")
 NEURALFOIL = Path("results/neuralfoil.csv")
+NEURALFOIL_LAYER = Path("results/neuralfoil_layer.npz")
+CORRECTED = Path("results/forces_corrected.csv")
+FIRST_FIELDS = ["numbers", "lift", "complete"]  # The versions of --first-field, see load_first.
 INPUTS = ["x", "y", "uinf_x", "uinf_y", "dist", "nx", "ny"]
 TARGETS = ["ux", "uy", "p", "nut"]
 TASKS = ["scarce", "reynolds", "aoa"]
@@ -103,7 +106,35 @@ def load_gp(name, version):
     return np.load(path)
 
 
-def load_panel(name, layer=False, body=False, neuralfoil=False, gp=""):
+def load_corrected(name):
+    """Return CL and CD of one case: the values of NeuralFoil with the correction of src/correct_forces.py."""
+    if not CORRECTED.exists():
+        raise FileNotFoundError(f"{CORRECTED} does not exist. Run: python src/correct_forces.py --save")
+    for line in CORRECTED.read_text().splitlines()[1:]:
+        case, cl, cd = line.split(",")
+        if case == name:
+            return float(cl), float(cd)
+    raise KeyError(f"{CORRECTED} does not have the case {name}")
+
+
+def load_first(name, version):
+    """Return the first field of src/first_field.py: (values at the nodes, values of the case).
+
+    The values of the case are the corrected CL and log10(corrected CD).
+    version "numbers": no values at the nodes. "lift": ux / U_inf, uy / U_inf, p / U_inf^2 of the fixed-lift potential flow.
+    "complete": also ux / U_inf, uy / U_inf, nut / U_inf and log10(nut / U_inf) with the boundary layer and the wake.
+    """
+    cl, cd = load_corrected(name)
+    case = np.array([cl, np.log10(cd)], np.float32)
+    if version == "numbers":
+        return None, case
+    path = PROCESSED / "first" / f"{name}.npy"
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/first_field.py")
+    return np.load(path)[:, :3 if version == "lift" else 7], case
+
+
+def load_panel(name, layer=False, body=False, neuralfoil=False, gp="", first_field=""):
     """Return the result of src/panel.py: (values at the nodes, values of the case).
 
     The potential flow: ux / U_inf, uy / U_inf, p / U_inf^2 at the nodes, and CL of the case.
@@ -111,6 +142,7 @@ def load_panel(name, layer=False, body=False, neuralfoil=False, gp=""):
     body: add the 4 body-fitted coordinates of src/panel.py at the nodes.
     neuralfoil: add the 4 values of load_neuralfoil to the values of the case.
     gp: the version of load_gp. Add its 4 fields at the nodes (empty: no fields).
+    first_field: the version of load_first. Add its values at the nodes and its 2 values of the case (empty: no values).
     """
     path = PROCESSED / "panel" / f"{name}.npz"
     if not path.exists():
@@ -119,7 +151,12 @@ def load_panel(name, layer=False, body=False, neuralfoil=False, gp=""):
     if (layer and "layer" not in d) or (body and "body" not in d):
         raise KeyError(f"{path} is from an old version. Run: python src/panel.py")
     nodes = [d["nodes"]] + ([d["layer"]] if layer else []) + ([d["body"]] if body else []) + ([load_gp(name, gp)] if gp else [])
-    return np.column_stack(nodes), np.concatenate([[d["cl"]], d["theta_te"] if layer else [], load_neuralfoil(name) if neuralfoil else []])
+    case = [[d["cl"]], d["theta_te"] if layer else [], load_neuralfoil(name) if neuralfoil else []]
+    if first_field:
+        at_nodes, values = load_first(name, first_field)
+        nodes += [] if at_nodes is None else [at_nodes]
+        case.append(values)
+    return np.column_stack(nodes), np.concatenate(case)
 
 
 def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
@@ -142,9 +179,9 @@ def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
     return np.column_stack([x, *extra]) if extra else x
 
 
-def case_columns(n_in, shape, panel=False, layer=False, neuralfoil=False):
-    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs, the CL and the 2 theta of the panel method and the 4 values of NeuralFoil."""
-    return [2, 3] + list(range(n_in - 6 * shape - panel - 2 * layer - 4 * neuralfoil, n_in))
+def case_columns(n_in, shape, panel=False, layer=False, neuralfoil=False, first_field=""):
+    """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs, the CL and the 2 theta of the panel method, the 4 values of NeuralFoil and the corrected CL and CD."""
+    return [2, 3] + list(range(n_in - 6 * shape - panel - 2 * layer - 4 * neuralfoil - 2 * bool(first_field), n_in))
 
 
 def overfitting_rate(log):

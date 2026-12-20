@@ -28,7 +28,7 @@ def load_predictor(run_dir, gp_p=False):
 
     def predict(name, x, extra=False):
         x = model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False), cfg.get("direction", False),
-                         load_panel(name, cfg.get("boundary_layer", False), cfg.get("body", False), cfg.get("neuralfoil", False), cfg.get("gp", "")) if cfg.get("panel") else None)
+                         load_panel(name, cfg.get("boundary_layer", False), cfg.get("body", False), cfg.get("neuralfoil", False), cfg.get("gp", ""), cfg.get("first_field", "")) if cfg.get("panel") else None)
         parts = torch.from_numpy(load_parts(name)).to(dev).double() if cfg.get("panel_correction") else None
         with torch.no_grad():
             raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"]).to(dev).double(), parts).cpu().numpy()

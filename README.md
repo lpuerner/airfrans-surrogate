@@ -66,10 +66,12 @@ python src/prepare_surface.py                # geometry of the surface for CD an
 python src/reference_forces.py               # CD and CL of the reference solution
 python src/panel.py                          # potential flow and boundary layer of each case
 python src/gp_field.py                       # Gaussian process fields, only for the option --gp of train.py (needs scikit-learn)
+python src/first_field.py                    # physical first field, only for the option --first-field of train.py
 python src/train.py --run my_run --epochs 1600 --scale uinf --log-dist --activation gelu --width 128 --shape --second --second-weight-decay 0.05 --panel --neuralfoil --seed 1
 python src/evaluate.py --run my_run --split test --plots 0
 python src/correct_forces.py --split test     # CD and CL without the flow field (needs scikit-learn)
 ```
 
-`results/neuralfoil.csv` contains the NeuralFoil values of all cases (`src/neuralfoil_cases.py` makes this file).
-`notebooks/colab_train.ipynb` does the training on Google Colab.
+`results/neuralfoil.csv` and `results/neuralfoil_layer.npz` contain the NeuralFoil values of all cases (`src/neuralfoil_cases.py` makes these files).
+`results/forces_corrected.csv` contains CL and CD after the correction (`python src/correct_forces.py --save` makes this file).
+`notebooks/colab_train.ipynb` does the training on Google Colab. `notebooks/colab_first_field.ipynb` trains the models with the physical first field.

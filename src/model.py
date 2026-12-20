@@ -131,7 +131,7 @@ class PointwiseMLP(nn.Module):
 
 def build_model(cfg, n_in):
     """Make the model from the config of a run. Old configs do not have all options."""
-    cols = case_columns(n_in, cfg.get("shape", False), cfg.get("panel", False), cfg.get("boundary_layer", False), cfg.get("neuralfoil", False))
+    cols = case_columns(n_in, cfg.get("shape", False), cfg.get("panel", False), cfg.get("boundary_layer", False), cfg.get("neuralfoil", False), cfg.get("first_field", ""))
     sigma = cfg.get("fourier", 0.0)
     return PointwiseMLP(n_in=n_in, n_out=7 if cfg.get("extra_targets") else 4, norm=cfg["norm"], width=cfg.get("width", 64), activation=cfg.get("activation", "relu"),
                         case_cols=cols if cfg.get("second") else None,
@@ -160,6 +160,8 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
     assert c.node_cols == [0, 1, *range(4, 15)] and c.case_cols == [2, 3, *range(15, 22)]
     e = build_model({"norm": "batch", "width": 128, "activation": "gelu", "shape": True, "second": True, "panel": True, "neuralfoil": True}, 22)
     assert e.node_cols == [0, 1, *range(4, 11)] and e.case_cols == [2, 3, *range(11, 22)]
+    d = build_model({"norm": "batch", "width": 128, "activation": "gelu", "shape": True, "second": True, "panel": True, "neuralfoil": True, "first_field": "lift"}, 27)
+    assert d.node_cols == [0, 1, *range(4, 14)] and d.case_cols == [2, 3, *range(14, 27)]
     # A circle of parts with the source strength 1 gives the velocity 1 / r outside (radius 1). With the vortex strength 1 it turns clockwise. The check uses 0.05.
     g = build_model({"norm": "batch", "width": 128, "activation": "gelu", "log_dist": True, "shape": True, "second": True, "panel": True, "panel_correction": True}, 18)
     z = -torch.linspace(0, 2 * torch.pi, 201)
