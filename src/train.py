@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--gp [gp_no_neuralfoil]] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--gp [gp_no_neuralfoil]] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -92,9 +92,9 @@ def loss_fn(pred, y, surf):
     return loss
 
 
-def extra_loss_fn(pred, y, surf):
-    """MSE of the total pressure on the volume nodes + MSE of the wall shear stress on the surface nodes."""
-    loss = F.mse_loss(pred[~surf, 4], y[~surf, 4])
+def extra_loss_fn(pred, y, surf, total_pressure=True):
+    """MSE of the total pressure on the volume nodes (if total_pressure) + MSE of the wall shear stress on the surface nodes."""
+    loss = F.mse_loss(pred[~surf, 4], y[~surf, 4]) if total_pressure else 0 * pred[0, 4]
     if surf.any():
         loss = loss + F.mse_loss(pred[surf, 5:], y[surf, 5:])
     return loss
@@ -120,6 +120,8 @@ def main():
                     help="a third network predicts extra sources and vortices on the surface and in the wake, only with --panel and --second")
     ap.add_argument("--extra-targets", type=float, default=0.0,
                     help="predict also the total pressure and the wall shear stress, value: weight of their loss (0: no extra targets; 0.25: same weight as one field)")
+    ap.add_argument("--no-total-pressure", action="store_true",
+                    help="with --extra-targets: the loss uses the wall shear stress only. The model still has the output for the total pressure, do not use it")
     ap.add_argument("--gp", nargs="?", const="gp", default="", choices=["gp", "gp_no_neuralfoil"],
                     help="predict the correction of the Gaussian process fields, which are also inputs, only with --panel and --scale uinf. Run src/gp_field.py first. gp_no_neuralfoil: fields without the values of NeuralFoil")
     ap.add_argument("--fourier", type=float, default=0.0,
@@ -143,6 +145,8 @@ def main():
 
     if a.gp and (not a.panel or a.scale != "uinf" or a.extra_targets):
         ap.error("--gp needs --panel and --scale uinf, and it does not work with --extra-targets")
+    if a.no_total_pressure and not a.extra_targets:
+        ap.error("--no-total-pressure needs --extra-targets")
 
     t0 = time.time()
     splits = load_splits(a.task)
@@ -153,7 +157,7 @@ def main():
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
         if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
-            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "neuralfoil": False, "panel_correction": False, "gp": "", **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
@@ -224,7 +228,7 @@ def main():
                 opt.zero_grad()
                 pred = model(x[idx], parts["train"][i])
                 loss = weight[i] * loss_fn(pred[:, :4], y[idx, :4], s[idx])
-                (loss + a.extra_targets * extra_loss_fn(pred, y[idx], s[idx]) if a.extra_targets else loss).backward()
+                (loss + a.extra_targets * extra_loss_fn(pred, y[idx], s[idx], not a.no_total_pressure) if a.extra_targets else loss).backward()
                 opt.step()
                 sched.step()
                 total += weight[i] * loss_fn(pred.detach() * to_field, y[idx] * to_field, s[idx]) if a.gp else loss.detach()
