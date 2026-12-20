@@ -24,12 +24,11 @@ The values of the fields are multiplied by 100: 0.036 (×10⁻²) means 0.00036.
 | [MARIO](https://arxiv.org/abs/2505.14704) (trained model of the authors, our evaluation) | 0.139 | 0.124 | 0.288 | <ins>0.525</ins> | 1.89 | <ins>0.127</ins> | <ins>0.52</ins> |
 | MLP of the [AirfRANS paper](https://arxiv.org/abs/2212.07564) (values from the paper) | 2.32 | 1.81 | 4.25 | 6.20 | 12.1 | 0.200 | 4.54 |
 
-- Our best model is better than MARIO for all values in the table. The comparison is not fully equal: our model gets a potential flow solution and 4 values of NeuralFoil as inputs, MARIO does not.
+- Our best model is better than MARIO for all values in the table. The comparison is not fully equal: our model gets a potential flow solution and 4 values of [NeuralFoil](https://github.com/peterdsharpe/NeuralFoil) as inputs, MARIO does not.
 - NeuralFoil adds outside knowledge: its authors trained it with about 8 million XFOIL calculations. Its paper does not name AirfRANS as training data.
 - Our best model has a lower error than GLOBE for the pressure (field and surface). For the velocity, the error of GLOBE is 1.5 times (ux) and 2.4 times (uy) lower. Its paper does not give νt, CL and CD.
 - All models in the table use the 200 training cases and the 200 test cases of the task `scarce`. The code of MARIO selects its checkpoint with the test set, our models do not use the test set for this.
 - The training cost is very different: GLOBE used 32 H100 GPUs, our model uses one T4 GPU.
-- If only CD and CL are necessary, NeuralFoil with our correction is much better (CD error 0.003), [see below](#cd-and-cl-without-the-flow-field).
 
 ### The improvements over time
 
@@ -53,56 +52,11 @@ Each row adds its changes to the model of the row above. All rows show one train
 - **Step 5:** the weight decay (0.05) gives a little lower validation loss (0.00536, without weight decay 0.00540) and less overfitting.
   This difference is small, and we have only one seed with weight decay. CD is worse than in step 4. On the validation set, p and νt are also worse.
 - **Step 6:** the second network also reads CL, CD and two shape factors of the boundary layer from NeuralFoil. The validation loss decreases from 0.0054 to 0.0038, and the CD error from 0.26 to 0.092.
-  We have only one seed of this model. The seeds 0 and 2 are the next training runs.
+  We have only one seed of this model.
 
 ## The best model
 
-Before the training, a panel method (`src/panel.py`) calculates the potential flow of each case: the flow without viscosity, from the surface and the inlet velocity only.
-This is a fast first approximation. The model gets it as an input and learns the remaining part, for example the boundary layer and the wake.
-
-The model calculates each node separately. It has about 138,000 parameters and two parts:
-
-1. **Main network** (77,000 parameters): reads the position, the distance to the surface (also as log10) and the surface normal of one node, and the velocity and the pressure of the potential flow at this node. It gives ux, uy, p and νt.
-   It has 7 hidden layers with 128 neurons and the GELU activation, and 2 layers with 16 neurons between them.
-2. **Second network** (60,000 parameters): reads the values that are the same for the complete case: the inlet velocity, the camber at 5 positions, the thickness of the airfoil, the CL of the potential flow, and 4 values of NeuralFoil (CL, CD, and the shape factor of the boundary layer near the trailing edge on the upper and on the lower side).
-   It gives one scale and one shift for each neuron of the 7 hidden layers. Thus, it adapts the main network to the case. The idea comes from MARIO.
-
-The targets are divided by the inlet speed U∞ (p by U∞²). One training run has 1600 epochs and takes about 2.3 h on a T4 GPU.
-
-## CD and CL without the flow field
-
-[NeuralFoil](https://github.com/peterdsharpe/NeuralFoil) is a small neural network that approximates XFOIL. Its authors trained it with about 8 million XFOIL calculations.
-It needs only the shape, the angle of attack and the Reynolds number. `src/correct_forces.py` corrects its CD and CL with a Gaussian process and the 200 training cases.
-
-| Test set, 200 cases | CD, mean relative error | CL, mean relative error |
-|---|---|---|
-| NeuralFoil without a correction | 8.0 % | 12.3 % |
-| NeuralFoil with our correction | **0.30 %** | **0.44 %** |
-
-The largest CD error of a test case is 5.2 %. This comparison is not equal to the other models, because NeuralFoil has the knowledge of many XFOIL calculations.
-
-## Current work
-
-We tested these changes of the model with the panel method (one seed each, compared on the validation set, 200 cases):
-
-- NeuralFoil values as inputs, together with weight decay: our best model.
-- **GP-MLP** (`--gp`): Gaussian processes predict a first field, and the MLP learns the remaining difference. The idea for the first field comes from [MMGP](https://arxiv.org/abs/2305.12871).
-  It has the lowest validation loss (0.0032), but the MLP adds almost nothing to the Gaussian processes. Thus, we keep the MLP with NeuralFoil inputs as our best model. The GP-MLP is better for the velocity and CL. On the test set, it is worse for p, νt and the surface pressure.
-- GP-MLP without NeuralFoil: much worse (validation loss 0.035). Without the second network: no clear difference.
-- Boundary layer inputs (momentum thickness) and additional targets (total pressure and wall shear stress): no improvement of the fields. But the directly predicted wall shear stress gives a friction drag error of only 0.010.
-- Body-fitted coordinates, and a learned correction of the panel method: clearly worse.
-
-Known problems of the best model (validation set):
-
-- Three cases have a stronger suction peak than all training cases. They make 63 % of the p error.
-- The νt error is high if the flow separates. The training set has few such cases.
-- The friction drag (mean error 0.13) and the pressure drag (0.24) are not exact enough.
-
-Next steps:
-
-1. Train the best model with the seeds 0 and 2.
-2. Add the wall shear stress as a target of the best model.
-3. Test the mean of the best model and the Gaussian process field.
+(Placeholder: the best model changes often at the moment. The description follows later.)
 
 ## Use
 
