@@ -1,13 +1,18 @@
 """Evaluate a trained run on all nodes of the test set or the validation set: the fields, CD and CL.
 
-Usage: python src/evaluate.py --run mlp_test [--split test] [--gp-p]
+Usage: python src/evaluate.py --run mlp_test [--split test] [--gp-p] [--f1 neuralfoil | shape | physics]
 The metrics agree with the code of the authors: mean over the cases of the MSE of the normalized fields,
 with the volume nodes and the surface nodes apart.
 The metrics always use the standard normalization (--scale std), so that all runs are comparable.
 The final results come from the test set (the same 200 cases as in the papers).
 CAUTION: Use --split val to select a model or an option. If you use the test set for this, its results are too good.
 The raw data is necessary only for the plots of the cases. Use --plots 0 on Google Colab.
-Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p):
+--f1 (F1 of IDEAS.md): change the predicted pressure at the surface nodes (Surface.pressure_shift), so that CD and CL move to
+a mean of the field values and the values of the Gaussian process of src/correct_forces.py. The weight of the Gaussian process is
+lambda = s_field^2 / (s_field^2 + s_gp^2) for each case: s_gp is its standard deviation for the case (ln CD, CL), s_field the RMS error
+of the field values (ln CD, CL) of this run on the validation set. Thus an uncertain Gaussian process changes the fields less.
+Run the evaluation without --f1 with --split val first: it writes forces_val.csv, which gives s_field.
+Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p, with --f1: + _f1_<gp>):
 - metrics_<split>.json (with the overfitting rate: validation loss / training loss, median of the last 25 epochs), forces_<split>.{json,csv,png}: the results of all cases together, and CD and CL of each case
 - cases_<split>.csv: the error of each case. near_wall_<split>.csv: the mean speed for each distance from the surface
 - loss.png, case_<n>_{reference,prediction,error}_airfoil.png
@@ -21,7 +26,7 @@ import matplotlib
 import numpy as np
 import pyvista as pv
 
-from data import RAW, TARGETS, case_params, crop_mask, load_case, load_reference_forces, load_splits, load_stats, overfitting_rate
+from data import RAW, TARGETS, case_params, crop_mask, load_case, load_corrected, load_reference_forces, load_splits, load_stats, overfitting_rate
 from forces import Surface, save_forces
 from predict import load_predictor
 
@@ -41,13 +46,24 @@ def main():
     ap.add_argument("--plots", type=int, default=2, help="number of cases to plot")
     ap.add_argument("--out", default="results/runs", help="folder of the run folders, for example the Google Drive folder")
     ap.add_argument("--gp-p", action="store_true", help="use p of the Gaussian processes without the correction, only for a run with --gp")
+    ap.add_argument("--f1", choices=["neuralfoil", "shape", "physics"], help="correct CD and CL with the surface pressure (F1) with this Gaussian process. Use the Gaussian process of the training: neuralfoil (Track A), physics (Track B), shape (old Track B runs)")
     a = ap.parse_args()
     out = Path(a.out) / a.run
 
     predict, checkpoint, cfg = load_predictor(out, a.gp_p)
     if a.gp_p and not cfg.get("gp"):
         ap.error("--gp-p needs a run with --gp")
-    tag = a.split + ("_gp_p" if a.gp_p else "")
+    tag = a.split + ("_gp_p" if a.gp_p else "") + (f"_f1_{a.f1}" if a.f1 else "")
+    f1 = []
+    if a.f1:
+        path = out / f"forces_val{'_gp_p' if a.gp_p else ''}.csv"
+        if not path.exists():
+            ap.error(f"{path} does not exist. Run the evaluation with --split val (without --f1) first.")
+        v = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf-8")
+        cd_r, cd_p = v["cd_pressure_ref"] + v["cd_friction_ref"], v["cd_pressure_pred"] + v["cd_friction_pred"]
+        ok = cd_p > 0
+        s_cd, s_cl = np.sqrt(np.mean(np.log(cd_p[ok] / cd_r[ok]) ** 2)), np.sqrt(np.mean((v["cl_pred"] - v["cl_ref"]) ** 2))
+        print(f"F1: RMS error of the field values on the validation set: ln CD {s_cd:.4f}, CL {s_cl:.4f}")
     st = load_stats(out / "stats.json")
     names = load_splits(cfg["task"])[a.split]
     if not names:
@@ -61,6 +77,19 @@ def main():
         x, y, s = load_case(c)
         pred = predict(c, x)  # Physical units.
         surface = Surface(c)
+        if a.f1:
+            cdp, cdf, cl_f = surface.coefficients(pred)
+            cl_gp, cd_gp, sd_cl, sd_cd = load_corrected(c, a.f1, std=True)
+            lam_cd, lam_cl = s_cd ** 2 / (s_cd ** 2 + sd_cd ** 2), s_cl ** 2 / (s_cl ** 2 + sd_cl ** 2)
+            cd_f = cdp + cdf
+            # shortcut: a field CD <= 0 has no logarithm, so take the CD of the Gaussian process. No case of the validation sets has one so far.
+            cd_t = np.exp(lam_cd * np.log(cd_gp) + (1 - lam_cd) * np.log(cd_f)) if cd_f > 0 else cd_gp
+            cl_t = lam_cl * cl_gp + (1 - lam_cl) * cl_f
+            nodes, dp = surface.pressure_shift(cd_t - cd_f, cl_t - cl_f)
+            pred[nodes, 2] += dp
+            check = surface.coefficients(pred)
+            assert abs(check[0] + check[1] - cd_t) < 1e-6 * cd_t and abs(check[2] - cl_t) < 1e-6, c
+            f1.append([lam_cd, lam_cl, np.abs(dp).max() / surface.q])
         if cfg.get("extra_targets"):
             friction.append(surface.friction_drag(predict(c, x, extra=True)[1][:, 1:]))
         pn = (pred - st["mean_out"]) / st["std_out"]
@@ -82,8 +111,8 @@ def main():
             xy, quads = np.asarray(m.points[:, :2]), m.cells_dict[pv.CellType.QUAD]
             keep = crop_mask(xy)  # Use the same crop as prepare_data.py and correct the node numbers of the cells.
             xy, quads = xy[keep], (np.cumsum(keep) - 1)[quads[keep[quads].all(1)]]
-            for tag, f in [("reference", y), ("prediction", pred), ("error", pred - y)]:
-                plot_fields(xy, quads, dict(zip(TARGETS, f.T)), VIEWS[1], out / f"case_{n}_{tag}_airfoil.png")
+            for kind, f in [("reference", y), ("prediction", pred), ("error", pred - y)]:
+                plot_fields(xy, quads, dict(zip(TARGETS, f.T)), VIEWS[1], out / f"case_{n}_{kind}_airfoil.png")
 
     np.savetxt(out / f"cases_{tag}.csv", np.column_stack([names, np.column_stack([vol, surf_err, negative]).round(8)]), fmt="%s", delimiter=",",
                comments="", header="case," + ",".join(TARGETS) + "," + ",".join(f"{k}_surface" for k in TARGETS) + ",share_negative_nut")
@@ -97,6 +126,12 @@ def main():
                "ranges_reference_min_max_prediction_min_max": {k: [float(v) for v in r] for k, r in ranges.items()}}
     if cfg["task"] == "scarce":
         metrics["paper_mlp_scarce_test"] = PAPER_MLP_SCARCE
+    if a.f1:
+        f1 = np.array(f1)
+        metrics["f1"] = {"gaussian_process": a.f1, "rms_field_error_val_ln_cd": float(s_cd), "rms_field_error_val_cl": float(s_cl),
+                         "lambda_cd_mean_min": [float(f1[:, 0].mean()), float(f1[:, 0].min())],
+                         "lambda_cl_mean_min": [float(f1[:, 1].mean()), float(f1[:, 1].min())],
+                         "largest_cp_change_median_max": [float(np.median(f1[:, 2])), float(f1[:, 2].max())]}
     log = None
     if (out / "log.csv").exists():  # Trained models of other authors have no log.
         log = np.genfromtxt(out / "log.csv", delimiter=",", names=True)

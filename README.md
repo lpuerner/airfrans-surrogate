@@ -70,8 +70,10 @@ python src/first_field.py                    # physical first field, only for th
 python src/train.py --run my_run --epochs 1600 --scale uinf --log-dist --activation gelu --width 128 --shape --second --second-weight-decay 0.05 --panel --neuralfoil --seed 1
 python src/evaluate.py --run my_run --split test --plots 0
 python src/correct_forces.py --split test     # CD and CL without the flow field (needs scikit-learn)
+python src/evaluate.py --run my_run --split test --f1 neuralfoil   # F1: correct CD and CL with the surface pressure (run --split val first)
 ```
 
 `results/neuralfoil.csv` and `results/neuralfoil_layer.npz` contain the NeuralFoil values of all cases (`src/neuralfoil_cases.py` makes these files).
 `results/forces_corrected.csv` contains CL and CD after the correction (`python src/correct_forces.py --save` makes this file).
+`results/forces_corrected_physics.csv` contains CL and CD without NeuralFoil: the Gaussian process corrects the panel CL and a Squire-Young CD (`python src/physics_features.py`, then `python src/correct_forces.py --save --gp physics`). F1 without NeuralFoil: `--f1 physics`.
 `notebooks/colab_train.ipynb` does the training on Google Colab. `notebooks/colab_first_field.ipynb` trains the models with the physical first field.

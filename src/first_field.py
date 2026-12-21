@@ -1,7 +1,7 @@
 """Calculate a first approximation of the fields from the corrected CL and CD, without training on fields (option --first-field of src/train.py).
 
-Usage: python src/first_field.py [--task scarce] [--check] [--no-neuralfoil]
-With --no-neuralfoil: only step 1, with the CL of results/forces_corrected_no_neuralfoil.csv. Output: data/processed/first_no_neuralfoil/.
+Usage: python src/first_field.py [--task scarce] [--check] [--gp neuralfoil | shape | physics]
+With --gp shape or physics (Track B): only step 1, with the CL of that Gaussian process of src/correct_forces.py. Output: data/processed/first_<gp>/.
 Needs results/forces_corrected.csv and results/neuralfoil_layer.npz (they are in the repository).
 1. Fixed-lift potential flow: the circulation comes from the corrected CL, not from the Kutta condition.
 2. Boundary layer: the momentum thickness, H and the edge speed of NeuralFoil give the speed profile and nut near the surface.
@@ -60,12 +60,12 @@ def layer_profile(d, u_inf, ue, theta, h):
     return u, nut
 
 
-def first_field(name, layer):
+def first_field(name, layer, gp="neuralfoil"):
     """Return the 7 values of all nodes of one case, see the output above. layer: theta, H and the edge speed of NeuralFoil, (side, value, position).
-    layer None: return only the 3 values of step 1, with the CL of the Gaussian process without NeuralFoil."""
+    layer None: return only the 3 values of step 1. gp: the Gaussian process of the CL, see load_corrected."""
     x, _, surf = load_case(name)
     u_inf, alpha = case_params(name)["U"], np.radians(case_params(name)["aoa"])
-    cl, cd = load_corrected(name, layer is not None)
+    cl, cd = load_corrected(name, gp)
     g = np.load(PROCESSED / "surface" / f"{name}.npz")
     q = g["points"][g["to_sub"], :2]
     q = q[surface_loop(q, g["lines"])].astype(float)
@@ -118,15 +118,16 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default="scarce", choices=TASKS)
     ap.add_argument("--check", action="store_true")
-    ap.add_argument("--no-neuralfoil", action="store_true", help="only the fixed-lift potential flow, with CL without NeuralFoil")
+    ap.add_argument("--gp", default="neuralfoil", choices=["neuralfoil", "shape", "physics"],
+                    help="the Gaussian process of CL and CD. Not neuralfoil: only the fixed-lift potential flow (Track B)")
     a = ap.parse_args()
     if a.check:
         check()
     else:
-        t0, folder = time.time(), PROCESSED / ("first_no_neuralfoil" if a.no_neuralfoil else "first")
+        t0, folder = time.time(), PROCESSED / ("first" if a.gp == "neuralfoil" else f"first_{a.gp}")
         folder.mkdir(exist_ok=True)
         names = [c for s in load_splits(a.task).values() for c in s]
-        if a.no_neuralfoil:
+        if a.gp != "neuralfoil":
             layers = dict.fromkeys(names)
         else:
             with np.load(NEURALFOIL_LAYER) as f:
@@ -134,7 +135,7 @@ if __name__ == "__main__":
         todo = [c for c in names if not (folder / f"{c}.npy").exists()]
         for i, c in enumerate(todo, 1):
             tmp = folder / "tmp.npy"  # A stop during the write must not leave an incomplete file.
-            np.save(tmp, first_field(c, layers[c]))
+            np.save(tmp, first_field(c, layers[c], a.gp))
             tmp.replace(folder / f"{c}.npy")
             if i % 50 == 0 or i == len(todo):
                 print(f"{i}/{len(todo)} cases, {time.time() - t0:.0f} s", flush=True)

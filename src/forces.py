@@ -41,12 +41,29 @@ class Surface:
         g = self.sub.compute_derivative(scalars="u", gradient="g").point_data["g"].reshape(-1, 3, 3)[self.to_sub, :2, :2]
         return NU * (g + g.transpose(0, 2, 1))
 
+    def node_normal(self):
+        """Return the normal of each surface node: the mean of the normals of its two lines."""
+        normal = np.zeros((len(self.to_sub), 2))
+        for end in self.lines.T:
+            np.add.at(normal, end, self.normal)
+        return normal / np.linalg.norm(normal, axis=1, keepdims=True)
+
+    def pressure_shift(self, d_cd, d_cl):
+        """Return (numbers of the surface nodes in the processed file, change of p at these nodes) that changes CD by d_cd and CL by d_cl (F1).
+
+        The change is dp = q (a n.e_drag + b n.e_lift) at the surface nodes only. a and b come from a 2 x 2 system,
+        because CD and CL are linear in p. This is the smallest smooth change of the surface pressure for the two values.
+        """
+        e = np.array([[np.cos(self.aoa), np.sin(self.aoa)], [-np.sin(self.aoa), np.cos(self.aoa)]])  # Drag direction, lift direction.
+        g = self.node_normal() @ e.T  # (nodes, 2)
+        mid = 0.5 * (g[self.lines[:, 0]] + g[self.lines[:, 1]])
+        a = -(self.normal * self.length[:, None]) @ e.T  # Change of CD and CL for dp / q = 1 on one line.
+        ab = np.linalg.solve(a.T @ mid, [d_cd, d_cl])
+        return self.ids[self.to_sub], self.q * g @ ab
+
     def wall_shear(self, fields):
         """Return (numbers of the surface nodes in the processed file, wall shear stress / (0.5 U_inf^2) in x and y at these nodes)."""
-        normal = np.zeros((len(self.to_sub), 2))
-        for end in self.lines.T:  # Normal of a node: mean of its two lines.
-            np.add.at(normal, end, self.normal)
-        normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+        normal = self.node_normal()
         tau = self.stress(np.asarray(fields[self.ids, :2], float))
         return self.ids[self.to_sub], np.einsum("nij,nj->ni", tau, normal) / self.q
 

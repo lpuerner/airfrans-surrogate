@@ -1,4 +1,5 @@
 """Shared paths and helpers for the AirfRANS data."""
+import functools
 import json
 from pathlib import Path
 
@@ -10,8 +11,12 @@ PROCESSED = Path("data/processed")
 NEURALFOIL = Path("results/neuralfoil.csv")
 NEURALFOIL_LAYER = Path("results/neuralfoil_layer.npz")
 CORRECTED = Path("results/forces_corrected.csv")
-CORRECTED_NO_NEURALFOIL = Path("results/forces_corrected_no_neuralfoil.csv")
-FIRST_FIELDS = ["numbers", "lift", "complete", "numbers_no_neuralfoil", "lift_no_neuralfoil"]  # The versions of --first-field, see load_first.
+# The CL and CD files of the three Gaussian processes of src/correct_forces.py (names of the glossary in CLAUDE.md).
+CORRECTED_FILES = {"neuralfoil": CORRECTED, "shape": Path("results/forces_corrected_shape.csv"), "physics": Path("results/forces_corrected_physics.csv")}
+PHYSICS = Path("results/physics_features.csv")  # src/physics_features.py
+PHYSICS_COLUMNS = ["cl_panel", "cp_min", "x_cp_min", "s_stag", "recovery_up", "recovery_low", "theta_up", "theta_low", "ue_up", "ue_low", "cd_sy"]
+# numbers_no_neuralfoil and lift_no_neuralfoil use the shape Gaussian process. The old runs on Drive have these names.
+FIRST_FIELDS = ["numbers", "lift", "complete", "numbers_no_neuralfoil", "lift_no_neuralfoil", "numbers_physics", "lift_physics", "layer_physics"]  # The versions of --first-field, see load_first.
 INPUTS = ["x", "y", "uinf_x", "uinf_y", "dist", "nx", "ny"]
 TARGETS = ["ux", "uy", "p", "nut"]
 TASKS = ["scarce", "reynolds", "aoa"]
@@ -91,6 +96,16 @@ def load_neuralfoil(name):
     raise KeyError(f"{NEURALFOIL} does not have the case {name}")
 
 
+@functools.cache
+def load_physics():
+    """Return {case name: {column: value}} of src/physics_features.py for the 600 cases of the task scarce."""
+    if not PHYSICS.exists():
+        raise FileNotFoundError(f"{PHYSICS} does not exist. Run: python src/physics_features.py")
+    lines = PHYSICS.read_text().splitlines()
+    assert lines[0].split(",")[1:] == PHYSICS_COLUMNS, f"{PHYSICS} is from an old version. Run: python src/physics_features.py"
+    return {r.split(",")[0]: dict(zip(PHYSICS_COLUMNS, map(float, r.split(",")[1:]))) for r in lines[1:]}
+
+
 def load_parts(name):
     """Return the parts of the surface and of the wake of one case, see flow_parts in src/panel.py."""
     with np.load(PROCESSED / "panel" / f"{name}.npz") as d:
@@ -107,15 +122,20 @@ def load_gp(name, version):
     return np.load(path)
 
 
-def load_corrected(name, neuralfoil=True):
-    """Return CL and CD of one case from src/correct_forces.py: the values of NeuralFoil with the correction, or (neuralfoil=False) the Gaussian process only."""
-    path = CORRECTED if neuralfoil else CORRECTED_NO_NEURALFOIL
+def load_corrected(name, gp="neuralfoil", std=False):
+    """Return CL and CD of one case from the Gaussian process gp of src/correct_forces.py (neuralfoil, shape or physics).
+
+    std: also return the standard deviation of the Gaussian process for CL and for ln CD.
+    """
+    path = CORRECTED_FILES[gp]
     if not path.exists():
-        raise FileNotFoundError(f"{path} does not exist. Run: python src/correct_forces.py --save{'' if neuralfoil else ' --no-neuralfoil'}")
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/correct_forces.py --save --gp {gp}")
     for line in path.read_text().splitlines()[1:]:
-        case, cl, cd = line.split(",")
+        case, *v = line.split(",")
         if case == name:
-            return float(cl), float(cd)
+            if std and len(v) < 4:
+                raise ValueError(f"{path} has no standard deviation. Run: python src/correct_forces.py --save --gp {gp}")
+            return tuple(map(float, v if std else v[:2]))
     raise KeyError(f"{path} does not have the case {name}")
 
 
@@ -125,17 +145,24 @@ def load_first(name, version):
     The values of the case are the corrected CL and log10(corrected CD).
     version "numbers": no values at the nodes. "lift": ux / U_inf, uy / U_inf, p / U_inf^2 of the fixed-lift potential flow.
     "complete": also ux / U_inf, uy / U_inf, nut / U_inf and log10(nut / U_inf) with the boundary layer and the wake.
-    "numbers_no_neuralfoil", "lift_no_neuralfoil": as "numbers" and "lift", but CL and CD come from a Gaussian process without NeuralFoil.
+    "numbers_no_neuralfoil", "lift_no_neuralfoil": as "numbers" and "lift", but CL and CD come from the shape Gaussian process.
+    "numbers_physics", "lift_physics": as "numbers" and "lift", but CL and CD come from the physics Gaussian process.
+    "layer_physics": as "numbers_physics", and 4 more values of the case from src/physics_features.py in place of the NeuralFoil
+    shape factors: log10 of the momentum thickness and ln(1 + pressure rise) at 97 % of the chord, upper and lower side.
     """
-    neuralfoil = not version.endswith("_no_neuralfoil")
-    cl, cd = load_corrected(name, neuralfoil)
+    kind, _, gp = version.partition("_")
+    gp = {"": "neuralfoil", "no_neuralfoil": "shape"}.get(gp, gp)
+    cl, cd = load_corrected(name, gp)
     case = np.array([cl, np.log10(cd)], np.float32)
-    if version.startswith("numbers"):
+    if kind == "layer":
+        v = load_physics()[name]
+        return None, np.append(case, [np.log10(v["theta_up"]), np.log10(v["theta_low"]), np.log1p(v["recovery_up"]), np.log1p(v["recovery_low"])]).astype(np.float32)
+    if kind == "numbers":
         return None, case
-    path = PROCESSED / ("first" if neuralfoil else "first_no_neuralfoil") / f"{name}.npy"
+    path = PROCESSED / ("first" if gp == "neuralfoil" else f"first_{gp}") / f"{name}.npy"
     if not path.exists():
-        raise FileNotFoundError(f"{path} does not exist. Run: python src/first_field.py{'' if neuralfoil else ' --no-neuralfoil'}")
-    return np.load(path)[:, :3 if version.startswith("lift") else 7], case
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/first_field.py --gp {gp}")
+    return np.load(path)[:, :3 if kind == "lift" else 7], case
 
 
 def load_panel(name, layer=False, body=False, neuralfoil=False, gp="", first_field=""):
@@ -146,7 +173,7 @@ def load_panel(name, layer=False, body=False, neuralfoil=False, gp="", first_fie
     body: add the 4 body-fitted coordinates of src/panel.py at the nodes.
     neuralfoil: add the 4 values of load_neuralfoil to the values of the case.
     gp: the version of load_gp. Add its 4 fields at the nodes (empty: no fields).
-    first_field: the version of load_first. Add its values at the nodes and its 2 values of the case (empty: no values).
+    first_field: the version of load_first. Add its values at the nodes and its values of the case (2, or 6 for layer_physics; empty: no values).
     """
     path = PROCESSED / "panel" / f"{name}.npz"
     if not path.exists():
@@ -183,9 +210,14 @@ def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
     return np.column_stack([x, *extra]) if extra else x
 
 
+def first_case_count(first_field):
+    """Return the number of values of the case of load_first for this version (0 without a first field)."""
+    return 0 if not first_field else 6 if first_field.startswith("layer") else 2
+
+
 def case_columns(n_in, shape, panel=False, layer=False, neuralfoil=False, first_field=""):
     """Return the columns of model_inputs that are constant in one case: U_inf and, if used, the 6 shape inputs, the CL and the 2 theta of the panel method, the 4 values of NeuralFoil and the corrected CL and CD."""
-    return [2, 3] + list(range(n_in - 6 * shape - panel - 2 * layer - 4 * neuralfoil - 2 * bool(first_field), n_in))
+    return [2, 3] + list(range(n_in - 6 * shape - panel - 2 * layer - 4 * neuralfoil - first_case_count(first_field), n_in))
 
 
 def overfitting_rate(log):
