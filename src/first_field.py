@@ -1,6 +1,7 @@
 """Calculate a first approximation of the fields from the corrected CL and CD, without training on fields (option --first-field of src/train.py).
 
-Usage: python src/first_field.py [--task scarce] [--check]
+Usage: python src/first_field.py [--task scarce] [--check] [--no-neuralfoil]
+With --no-neuralfoil: only step 1, with the CL of results/forces_corrected_no_neuralfoil.csv. Output: data/processed/first_no_neuralfoil/.
 Needs results/forces_corrected.csv and results/neuralfoil_layer.npz (they are in the repository).
 1. Fixed-lift potential flow: the circulation comes from the corrected CL, not from the Kutta condition.
 2. Boundary layer: the momentum thickness, H and the edge speed of NeuralFoil give the speed profile and nut near the surface.
@@ -60,10 +61,11 @@ def layer_profile(d, u_inf, ue, theta, h):
 
 
 def first_field(name, layer):
-    """Return the 7 values of all nodes of one case, see the output above. layer: theta, H and the edge speed of NeuralFoil, (side, value, position)."""
+    """Return the 7 values of all nodes of one case, see the output above. layer: theta, H and the edge speed of NeuralFoil, (side, value, position).
+    layer None: return only the 3 values of step 1, with the CL of the Gaussian process without NeuralFoil."""
     x, _, surf = load_case(name)
     u_inf, alpha = case_params(name)["U"], np.radians(case_params(name)["aoa"])
-    cl, cd = load_corrected(name)
+    cl, cd = load_corrected(name, layer is not None)
     g = np.load(PROCESSED / "surface" / f"{name}.npz")
     q = g["points"][g["to_sub"], :2]
     q = q[surface_loop(q, g["lines"])].astype(float)
@@ -75,6 +77,10 @@ def first_field(name, layer):
     v[surf] = ((vt + np.roll(vt, 1, 0)) / 2)[cKDTree(q[:-1]).query(x[surf, :2])[1]]
     v *= np.minimum(1, speed_limit(x[:, 0]) / np.maximum(np.linalg.norm(v, axis=1), 1e-6))[:, None]
     p = 0.5 * (1 - (v ** 2).sum(1))
+    if layer is None:
+        out = np.column_stack([v, p]).astype(np.float32)
+        assert np.isfinite(out).all(), name
+        return out
 
     s = x[surf]
     near = cKDTree(s[:, :2]).query(x[:, :2])[1]
@@ -112,15 +118,19 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--task", default="scarce", choices=TASKS)
     ap.add_argument("--check", action="store_true")
+    ap.add_argument("--no-neuralfoil", action="store_true", help="only the fixed-lift potential flow, with CL without NeuralFoil")
     a = ap.parse_args()
     if a.check:
         check()
     else:
-        t0, folder = time.time(), PROCESSED / "first"
+        t0, folder = time.time(), PROCESSED / ("first_no_neuralfoil" if a.no_neuralfoil else "first")
         folder.mkdir(exist_ok=True)
-        with np.load(NEURALFOIL_LAYER) as f:
-            layers = dict(zip(f["case"].tolist(), f["layer"].astype(float)))
         names = [c for s in load_splits(a.task).values() for c in s]
+        if a.no_neuralfoil:
+            layers = dict.fromkeys(names)
+        else:
+            with np.load(NEURALFOIL_LAYER) as f:
+                layers = dict(zip(f["case"].tolist(), f["layer"].astype(float)))
         todo = [c for c in names if not (folder / f"{c}.npy").exists()]
         for i, c in enumerate(todo, 1):
             tmp = folder / "tmp.npy"  # A stop during the write must not leave an incomplete file.

@@ -10,7 +10,8 @@ PROCESSED = Path("data/processed")
 NEURALFOIL = Path("results/neuralfoil.csv")
 NEURALFOIL_LAYER = Path("results/neuralfoil_layer.npz")
 CORRECTED = Path("results/forces_corrected.csv")
-FIRST_FIELDS = ["numbers", "lift", "complete"]  # The versions of --first-field, see load_first.
+CORRECTED_NO_NEURALFOIL = Path("results/forces_corrected_no_neuralfoil.csv")
+FIRST_FIELDS = ["numbers", "lift", "complete", "numbers_no_neuralfoil", "lift_no_neuralfoil"]  # The versions of --first-field, see load_first.
 INPUTS = ["x", "y", "uinf_x", "uinf_y", "dist", "nx", "ny"]
 TARGETS = ["ux", "uy", "p", "nut"]
 TASKS = ["scarce", "reynolds", "aoa"]
@@ -106,15 +107,16 @@ def load_gp(name, version):
     return np.load(path)
 
 
-def load_corrected(name):
-    """Return CL and CD of one case: the values of NeuralFoil with the correction of src/correct_forces.py."""
-    if not CORRECTED.exists():
-        raise FileNotFoundError(f"{CORRECTED} does not exist. Run: python src/correct_forces.py --save")
-    for line in CORRECTED.read_text().splitlines()[1:]:
+def load_corrected(name, neuralfoil=True):
+    """Return CL and CD of one case from src/correct_forces.py: the values of NeuralFoil with the correction, or (neuralfoil=False) the Gaussian process only."""
+    path = CORRECTED if neuralfoil else CORRECTED_NO_NEURALFOIL
+    if not path.exists():
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/correct_forces.py --save{'' if neuralfoil else ' --no-neuralfoil'}")
+    for line in path.read_text().splitlines()[1:]:
         case, cl, cd = line.split(",")
         if case == name:
             return float(cl), float(cd)
-    raise KeyError(f"{CORRECTED} does not have the case {name}")
+    raise KeyError(f"{path} does not have the case {name}")
 
 
 def load_first(name, version):
@@ -123,15 +125,17 @@ def load_first(name, version):
     The values of the case are the corrected CL and log10(corrected CD).
     version "numbers": no values at the nodes. "lift": ux / U_inf, uy / U_inf, p / U_inf^2 of the fixed-lift potential flow.
     "complete": also ux / U_inf, uy / U_inf, nut / U_inf and log10(nut / U_inf) with the boundary layer and the wake.
+    "numbers_no_neuralfoil", "lift_no_neuralfoil": as "numbers" and "lift", but CL and CD come from a Gaussian process without NeuralFoil.
     """
-    cl, cd = load_corrected(name)
+    neuralfoil = not version.endswith("_no_neuralfoil")
+    cl, cd = load_corrected(name, neuralfoil)
     case = np.array([cl, np.log10(cd)], np.float32)
-    if version == "numbers":
+    if version.startswith("numbers"):
         return None, case
-    path = PROCESSED / "first" / f"{name}.npy"
+    path = PROCESSED / ("first" if neuralfoil else "first_no_neuralfoil") / f"{name}.npy"
     if not path.exists():
-        raise FileNotFoundError(f"{path} does not exist. Run: python src/first_field.py")
-    return np.load(path)[:, :3 if version == "lift" else 7], case
+        raise FileNotFoundError(f"{path} does not exist. Run: python src/first_field.py{'' if neuralfoil else ' --no-neuralfoil'}")
+    return np.load(path)[:, :3 if version.startswith("lift") else 7], case
 
 
 def load_panel(name, layer=False, body=False, neuralfoil=False, gp="", first_field=""):
