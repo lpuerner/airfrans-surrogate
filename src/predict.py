@@ -3,7 +3,7 @@ import json
 
 import torch
 
-from data import load_gp, load_panel, load_parts, load_stats, model_inputs, target_scale
+from data import load_gp, load_panel, load_parts, load_stats, model_inputs, rotate, surface_tokens, target_scale
 from model import build_model
 
 
@@ -27,9 +27,12 @@ def load_predictor(run_dir, gp_p=False):
     model.double().eval().to(dev)  # float32 gives large rounding errors in batch norm if the values of a layer are almost constant.
 
     def predict(name, x, extra=False):
+        x0 = x
         x = model_inputs(x, cfg.get("log_dist", False), cfg.get("shape", False), cfg.get("direction", False),
-                         load_panel(name, cfg.get("boundary_layer", False), cfg.get("body", False), cfg.get("neuralfoil", False), cfg.get("gp", ""), cfg.get("first_field", "")) if cfg.get("panel") else None)
-        parts = torch.from_numpy(load_parts(name)).to(dev).double() if cfg.get("panel_correction") else None
+                         load_panel(name, cfg.get("boundary_layer", False), cfg.get("body", False), cfg.get("neuralfoil", False), cfg.get("gp", ""), cfg.get("first_field", "")) if cfg.get("panel") else None,
+                         cfg.get("wind", False))
+        parts = load_parts(name) if cfg.get("panel_correction") else surface_tokens(name, x0, cfg.get("wind", False)) if cfg.get("surface") else None
+        parts = None if parts is None else torch.from_numpy(parts).to(dev).double()
         with torch.no_grad():
             raw = model(torch.from_numpy((x - st["mean_in"]) / st["std_in"]).to(dev).double(), parts).cpu().numpy()
         fields = raw[:, :4] * std + mean
@@ -39,5 +42,7 @@ def load_predictor(run_dir, gp_p=False):
             if gp_p:
                 fields[:, 2] = first[:, 2]
         fields = fields * target_scale(name, scale)
+        if cfg.get("wind"):  # The model predicts ux, uy in the wind frame.
+            fields[:, :2] = rotate(fields[:, :2], x0, back=True)
         return (fields, raw[:, 4:] * st["std_extra"] + st["mean_extra"]) if extra else fields
     return predict, checkpoint, cfg

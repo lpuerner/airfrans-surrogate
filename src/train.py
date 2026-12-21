@@ -18,17 +18,18 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data import FIRST_FIELDS, PROCESSED, TASKS, load_case, load_gp, load_panel, load_parts, load_splits, load_stats, model_inputs, target_scale
+from data import FIRST_FIELDS, PROCESSED, TASKS, load_case, load_gp, load_panel, load_parts, load_splits, load_stats, model_inputs, rotate, surface_tokens, target_scale
 from model import ACTIVATIONS, build_model
 
 
-def add_run_stats(stats, names, scale, log_dist, shape, direction, panel, layer, body, neuralfoil, gp, first_field):
+def add_run_stats(stats, names, scale, log_dist, shape, direction, panel, layer, body, neuralfoil, gp, first_field, wind):
     """Add the mean and the standard deviation of the scaled targets and of the optional inputs, from the training set."""
-    first = 5 if direction else 7  # The direction replaces the inputs 5 and 6 (nx, ny).
+    first = 0 if wind else 5 if direction else 7  # The direction replaces the inputs 5 and 6 (nx, ny). The wind frame changes all inputs.
     n, s1, s2 = 0, 0.0, 0.0
     for c in names:
         x, y, _ = load_case(c)
-        a = np.column_stack([y / target_scale(c, scale), model_inputs(x, log_dist, shape, direction, load_panel(c, layer, body, neuralfoil, gp, first_field) if panel else None)[:, first:]]).astype(np.float64)
+        y = np.column_stack([rotate(y[:, :2], x), y[:, 2:]]) if wind else y
+        a = np.column_stack([y / target_scale(c, scale), model_inputs(x, log_dist, shape, direction, load_panel(c, layer, body, neuralfoil, gp, first_field) if panel else None, wind)[:, first:]]).astype(np.float64)
         n, s1, s2 = n + len(a), s1 + a.sum(0), s2 + (a ** 2).sum(0)
     mean = s1 / n
     std = np.sqrt(s2 / n - mean ** 2)
@@ -72,13 +73,14 @@ def add_extra_targets(cases, names, st, dev):
     return out
 
 
-def load_normalized(names, st, dev, scale, log_dist, shape, direction, panel, layer, body, neuralfoil, gp, first_field):
+def load_normalized(names, st, dev, scale, log_dist, shape, direction, panel, layer, body, neuralfoil, gp, first_field, wind):
     """Load the cases and normalize them with the statistics of the training set."""
     mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
     out = []
     for c in names:
         x, y, s = load_case(c)
-        x = (model_inputs(x, log_dist, shape, direction, load_panel(c, layer, body, neuralfoil, gp, first_field) if panel else None) - st["mean_in"]) / st["std_in"]
+        y = np.column_stack([rotate(y[:, :2], x), y[:, 2:]]) if wind else y
+        x = (model_inputs(x, log_dist, shape, direction, load_panel(c, layer, body, neuralfoil, gp, first_field) if panel else None, wind) - st["mean_in"]) / st["std_in"]
         y = (y / target_scale(c, scale) - (load_gp(c, gp) if gp else 0) - mean) / std
         out.append(tuple(torch.from_numpy(v).to(dev) for v in (x.astype(np.float32), y.astype(np.float32), s)))
     return out
@@ -126,6 +128,10 @@ def main():
                     help="predict the correction of the Gaussian process fields, which are also inputs, only with --panel and --scale uinf. Run src/gp_field.py first. gp_no_neuralfoil: fields without the values of NeuralFoil")
     ap.add_argument("--first-field", default="", choices=["", *FIRST_FIELDS],
                     help="add the corrected CL and CD as inputs (numbers), also the fixed-lift potential flow (lift), also its boundary layer, wake and nut (complete), only with --panel and --second. Run src/first_field.py first")
+    ap.add_argument("--surface", action="store_true",
+                    help="surface encoder: the parts of the surface and of the wake exchange information, and each node reads them, only with --panel and --second")
+    ap.add_argument("--wind", action="store_true",
+                    help="inputs and targets ux, uy in the wind frame: the x axis is the inflow direction. The prediction is turned back")
     ap.add_argument("--fourier", type=float, default=0.0,
                     help="add 64 random Fourier features of the inputs, value: standard deviation of the frequencies (0: no Fourier features)")
     ap.add_argument("--shape", action="store_true", help="add the camber at 5 positions and the maximum thickness of the airfoil as inputs")
@@ -142,11 +148,15 @@ def main():
     a = ap.parse_args()
     if (a.boundary_layer or a.body) and not a.panel:
         ap.error("--boundary-layer and --body need --panel")
-    if (a.neuralfoil or a.panel_correction or a.first_field) and not (a.panel and a.second):
-        ap.error("--neuralfoil, --panel-correction and --first-field need --panel and --second")
+    if (a.neuralfoil or a.panel_correction or a.first_field or a.surface) and not (a.panel and a.second):
+        ap.error("--neuralfoil, --panel-correction, --first-field and --surface need --panel and --second")
+    if a.surface and a.panel_correction:
+        ap.error("--surface does not work with --panel-correction")
 
     if a.gp and (not a.panel or a.scale != "uinf" or a.extra_targets):
         ap.error("--gp needs --panel and --scale uinf, and it does not work with --extra-targets")
+    if a.wind and (a.gp or a.first_field or a.body or a.panel_correction or a.extra_targets):
+        ap.error("--wind does not work with --gp, --first-field, --body, --panel-correction and --extra-targets")
     if a.no_total_pressure and not a.extra_targets:
         ap.error("--no-total-pressure needs --extra-targets")
 
@@ -159,13 +169,13 @@ def main():
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
         if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
-            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
         stats = json.loads((PROCESSED / f"stats_{a.task}.json").read_text())
-        if a.scale == "uinf" or a.log_dist or a.shape or a.direction or a.panel:
-            add_run_stats(stats, splits["train"], a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field)
+        if a.scale == "uinf" or a.log_dist or a.shape or a.direction or a.panel or a.wind:
+            add_run_stats(stats, splits["train"], a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field, a.wind)
         if a.gp:
             add_gp_stats(stats, splits["train"], a.gp)
         if a.extra_targets:
@@ -173,13 +183,15 @@ def main():
         (out / "stats.json").write_text(json.dumps(stats, indent=1))  # The evaluation must use the same statistics.
 
     st = load_stats(out / "stats.json")
-    train = load_normalized(splits["train"], st, dev, a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field)
-    val = load_normalized(splits["val"], st, dev, a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field)
+    train = load_normalized(splits["train"], st, dev, a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field, a.wind)
+    val = load_normalized(splits["val"], st, dev, a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field, a.wind)
 
     if a.extra_targets:  # The validation loss uses the 4 fields only, so that all runs are comparable.
         train = add_extra_targets(train, splits["train"], st, dev)
 
-    parts = {k: [torch.from_numpy(load_parts(c)).to(dev) if a.panel_correction else None for c in splits[k]] for k in ("train", "val")}
+    def case_parts(c):
+        return load_parts(c) if a.panel_correction else surface_tokens(c, load_case(c)[0], a.wind) if a.surface else None
+    parts = {k: [None if (p := case_parts(c)) is None else torch.from_numpy(p).to(dev) for c in splits[k]] for k in ("train", "val")}
 
     # With --gp, change the normalized correction to the normalization of the fields. The loss in the log is then comparable with the other runs.
     to_field = torch.from_numpy(st["std_scaled"] / st["std_field"]).to(dev) if a.gp else 1.0
@@ -197,7 +209,7 @@ def main():
 
     torch.manual_seed(a.seed)
     model = build_model(vars(a), len(st["mean_in"])).to(dev)
-    if a.panel_correction:
+    if a.panel_correction or a.surface:
         model.in_mean.copy_(torch.from_numpy(st["mean_in"]))
         model.in_std.copy_(torch.from_numpy(st["std_in"]))
     # Weight decay acts on the weight matrices only, not on the bias and the batch norm parameters.

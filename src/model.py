@@ -59,10 +59,17 @@ class PointwiseMLP(nn.Module):
     and of the wake (parts of src/panel.py) and the values of the case. It gives one source strength and one vortex strength for each part.
     The formulas of the panel method give the extra velocity and the change of p at each node: 3 more inputs of the main network. They are 0 at the start.
     Set in_mean and in_std (statistics of the inputs), because the formulas need the position in m.
+
+    surface: surface encoder, only with case_cols. Give the 10 values of data.surface_tokens of each part as the second argument of forward.
+    The parts and the values of the case go through 2 attention layers: each part gets information from all other parts.
+    Then each node reads all parts with attention (4 heads). A term -beta * log(distance + 1 mm) per head prefers the near parts,
+    as the influence of a source decreases with the distance. This gives 16 more inputs of the main network,
+    and the mean of the parts is an additional input of the second network. Both are 0 at the start.
+    Set in_mean and in_std, because the distance needs the position in m.
     """
 
     def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu", case_cols=None, second_width=32,
-                 fourier_cols=None, fourier_sigma=1.0, correction=None):
+                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False):
         super().__init__()
         w, z, act = width, width // 8, ACTIVATIONS[activation]
         self.case_cols = case_cols
@@ -70,11 +77,11 @@ class PointwiseMLP(nn.Module):
         self.fourier_cols = fourier_cols
         if fourier_cols:
             self.register_buffer("frequencies", fourier_sigma * torch.randn(len(fourier_cols), 64))
-        self.correction = correction
-        if correction:
+        self.correction, self.surface = correction, surface
+        if correction or surface:
             self.register_buffer("in_mean", torch.zeros(n_in))
             self.register_buffer("in_std", torch.ones(n_in))
-        n_in = len(self.node_cols) + (128 if fourier_cols else 0) + (3 if correction else 0)
+        n_in = len(self.node_cols) + (128 if fourier_cols else 0) + (3 if correction else 0) + (16 if surface else 0)
         self.net = nn.Sequential(
             *mlp([n_in, w, w, z], act),
             *mlp([z, w, w, w, z], act, norm=norm),
@@ -83,13 +90,23 @@ class PointwiseMLP(nn.Module):
 
         if case_cols:
             self.hidden = sum(isinstance(m, act) for m in self.net)
-            self.second = nn.Sequential(*mlp([len(case_cols), second_width, second_width, 2 * w * self.hidden], act))
+            self.second = nn.Sequential(*mlp([len(case_cols) + (64 if surface else 0), second_width, second_width, 2 * w * self.hidden], act))
             nn.init.zeros_(self.second[-1].weight)
             nn.init.zeros_(self.second[-1].bias)
         if correction:
             self.strength = nn.Sequential(*mlp([7 + len(case_cols), 64, 64, 2], act))
             nn.init.zeros_(self.strength[-1].weight)
             nn.init.zeros_(self.strength[-1].bias)
+        if surface:
+            d = 64
+            self.token_in = nn.Linear(10 + len(case_cols), d)
+            self.panel_layers = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 4, 2 * d, dropout=0.0, activation="gelu", batch_first=True, norm_first=True),
+                                                      2, enable_nested_tensor=False)
+            self.query, self.key, self.value = nn.Linear(len(self.node_cols), d), nn.Linear(d, d), nn.Linear(d, d)
+            self.decay = nn.Parameter(torch.full((4,), 0.5413))  # softplus(0.5413) = 1: the weight decreases with 1 / distance at the start.
+            self.read = nn.Linear(d, 16)
+            nn.init.zeros_(self.read.weight)
+            nn.init.zeros_(self.read.bias)
 
     def strengths(self, x, parts):
         """Return the source strength and the vortex strength of each part, divided by U_inf.
@@ -111,16 +128,34 @@ class PointwiseMLP(nn.Module):
         dp = -(v * dv).sum(1, keepdim=True) - 0.5 * (dv ** 2).sum(1, keepdim=True)  # Bernoulli equation.
         return torch.cat([dv, dp], 1) / self.in_std[self.correction:self.correction + 3]
 
+    def read_surface(self, x, tokens):
+        """Return the information of the surface for each node (n, 16) and the mean of the parts after the attention layers (64)."""
+        t = self.token_in(torch.cat([tokens, x[:1, self.case_cols].expand(len(tokens), -1)], 1))
+        t = self.panel_layers(t.unsqueeze(0))[0]
+        k, v = self.key(t).view(len(t), 4, -1), self.value(t).view(len(t), 4, -1)
+        xy, beta = x[:, :2] * self.in_std[:2] + self.in_mean[:2], F.softplus(self.decay)[:, None]
+        out = []
+        for i in range(0, len(x), 32768):  # Chunks limit the memory in the evaluation with all nodes of a case.
+            q = self.query(x[i:i + 32768, self.node_cols]).view(-1, 4, k.shape[2])
+            logit = torch.einsum("nhd,phd->nhp", q, k) / k.shape[2] ** 0.5 - beta * torch.log(torch.cdist(xy[i:i + 32768], tokens[:, :2]) + 1e-3)[:, None]
+            out.append(torch.einsum("nhp,phd->nhd", logit.softmax(-1), v).reshape(len(q), -1))
+        return self.read(torch.cat(out)), t.mean(0)
+
     def forward(self, x, parts=None):
         h = x[:, self.node_cols]
         if self.correction:
             h = torch.cat([h, self.extra_flow(x, parts)], 1)
+        pooled = None
+        if self.surface:
+            s, pooled = self.read_surface(x, parts)
+            h = torch.cat([h, s], 1)
         if self.fourier_cols:
             angle = 2 * torch.pi * x[:, self.fourier_cols] @ self.frequencies
             h = torch.cat([h, angle.sin(), angle.cos()], 1)
         if not self.case_cols:
             return self.net(h)
-        mod = iter(self.second(x[0, self.case_cols]).view(self.hidden, 2, -1))
+        c = x[0, self.case_cols] if pooled is None else torch.cat([x[0, self.case_cols], pooled])
+        mod = iter(self.second(c).view(self.hidden, 2, -1))
         for m in self.net:
             if not isinstance(m, (nn.Linear, nn.BatchNorm1d, nn.LayerNorm)):  # Before each activation function.
                 scale, shift = next(mod)
@@ -136,7 +171,7 @@ def build_model(cfg, n_in):
     return PointwiseMLP(n_in=n_in, n_out=7 if cfg.get("extra_targets") else 4, norm=cfg["norm"], width=cfg.get("width", 64), activation=cfg.get("activation", "relu"),
                         case_cols=cols if cfg.get("second") else None,
                         fourier_cols=[i for i in range(n_in) if i not in cols] if sigma else None, fourier_sigma=sigma,
-                        correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None)
+                        correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None, surface=cfg.get("surface", False))
 
 
 if __name__ == "__main__":  # Self-check of the second network and of the Fourier features.
@@ -175,4 +210,16 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
         dv, exact = g.extra_flow(q, parts), 0.05 * torch.tensor(exact)
         assert (dv[:, :2] - exact).abs().max() < 1e-4 and (dv[:, 2] + exact[:, 0] + 0.5 * (exact ** 2).sum(1)).abs().max() < 2e-4, (k, dv)
     assert "frequencies" in f.state_dict() and not f.frequencies.requires_grad
+    # Surface encoder: no effect at the start; after a change of the read layer, the nodes depend on the parts; chunks give the same values.
+    m = build_model({"norm": "layer", "width": 128, "activation": "gelu", "log_dist": True, "shape": True, "second": True, "panel": True, "surface": True}, 18)
+    tok, xs = torch.randn(88, 10), torch.randn(40000, 18)
+    xs[:, m.case_cols] = xs[0, m.case_cols]
+    base = m.net(torch.cat([xs[:, m.node_cols], torch.zeros(40000, 16)], 1))
+    assert torch.allclose(m(xs, tok), base)
+    nn.init.normal_(m.read.weight, std=0.1)
+    tok2 = tok.clone()
+    tok2[5, 4] += 1
+    assert (m(xs, tok) - m(xs, tok2)).abs().max() > 1e-5
+    with torch.no_grad():
+        assert torch.allclose(m.read_surface(xs, tok)[0][32768:], m.read_surface(xs[32768:], tok)[0], atol=1e-5)
     print("ok,", sum(p.numel() for p in model.parameters()), "parameters with the second network,", sum(p.numel() for p in f.parameters()), "with Fourier features")

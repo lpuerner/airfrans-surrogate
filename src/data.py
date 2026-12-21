@@ -114,6 +114,21 @@ def load_parts(name):
         return d["parts"]
 
 
+def surface_tokens(name, x, wind=False):
+    """Return the 88 parts of load_parts as the inputs of the surface encoder: (88, 10).
+
+    0, 1: center in m. 2, 3: direction of the part. 4: speed / U_inf of the potential flow. 5: log10(theta) + 3. 6: log10(length) + 2.
+    7: 1 for the wake. 8, 9: 1 for the lower side, 1 for the upper side.
+    x: the inputs of all nodes of the case. wind: center and direction in the wind frame (see rotate).
+    """
+    p = load_parts(name)
+    c, t = p[:, 7:9], p[:, 2:4] - p[:, :2]
+    t = t / np.linalg.norm(t, axis=1, keepdims=True)
+    if wind:
+        c, t = rotate(c, x), rotate(t, x)
+    return np.column_stack([c, t, p[:, 5:7], p[:, 9:10], p[:, 4:5], p[:, 10:12]]).astype(np.float32)
+
+
 def load_gp(name, version):
     """Return the fields of src/gp_field.py at the nodes: ux / U_inf, uy / U_inf, p / U_inf^2, nut / U_inf. version: "gp" or "gp_no_neuralfoil"."""
     path = PROCESSED / version / f"{name}.npy"
@@ -190,23 +205,40 @@ def load_panel(name, layer=False, body=False, neuralfoil=False, gp="", first_fie
     return np.column_stack(nodes), np.concatenate(case)
 
 
-def model_inputs(x, log_dist, shape=False, direction=False, panel=None):
+def rotate(v, x, back=False):
+    """Turn the vectors v (n, 2) into the wind frame: the x axis is the inflow direction. back: from the wind frame into the airfoil frame.
+
+    x: the inputs of all nodes of one case. The inflow direction comes from U_inf (columns 2, 3).
+    """
+    c, s = x[0, 2:4] / np.hypot(x[0, 2], x[0, 3])
+    s = -s if back else s
+    return np.column_stack([c * v[:, 0] + s * v[:, 1], -s * v[:, 0] + c * v[:, 1]]).astype(v.dtype)
+
+
+def model_inputs(x, log_dist, shape=False, direction=False, panel=None, wind=False):
     """Make the inputs of the model from the 7 inputs of the paper. x: the inputs of all nodes of one case.
 
     log_dist: log10(distance). The first nodes are at 1 to 2 um, the surface nodes get 1 um.
     shape: the 6 values of shape_inputs, the same for all nodes of the case.
     direction: replace nx, ny (0 at all nodes that are not on the surface) by surface_direction.
     panel: the result of load_panel. Add its values at the nodes and its values of the case. The values of the case are the last columns.
+    wind: turn x, y, nx, ny and the panel ux, uy into the wind frame (see rotate). U_inf x, U_inf y become the speed U and the angle of attack in rad.
+        The shape inputs stay in the airfoil frame.
     """
     extra = [np.log10(np.maximum(x[:, 4], 1e-6))] if log_dist else []
     if panel is not None:
-        extra.append(panel[0])
+        extra.append(np.column_stack([rotate(panel[0][:, :2], x), panel[0][:, 2:]]) if wind else panel[0])
     if shape:
         extra += [np.full(len(x), v, np.float32) for v in shape_inputs(x)]
     if panel is not None:
         extra += [np.full(len(x), v, np.float32) for v in panel[1]]
     if direction:
         x = np.column_stack([x[:, :5], surface_direction(x)])
+    if wind:
+        u = rotate(x[:1, 2:4], x)[0]
+        assert abs(u[1]) < 1e-5 * u[0], "the inflow is not on the x axis of the wind frame"
+        alpha = np.arctan2(x[0, 3], x[0, 2])
+        x = np.column_stack([rotate(x[:, :2], x), np.full(len(x), u[0]), np.full(len(x), alpha), x[:, 4], rotate(x[:, 5:7], x)]).astype(np.float32)
     return np.column_stack([x, *extra]) if extra else x
 
 
