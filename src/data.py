@@ -39,6 +39,11 @@ def uinf(name):
     return np.array([p["U"] * np.cos(a), p["U"] * np.sin(a)], dtype=np.float32)
 
 
+def no_slip_factor(x):
+    """Return d / (d + 0.1 mm) of each node, (n, 1). d: distance from the surface in m. It is exactly 0 on the surface and almost 1 far from it."""
+    return x[:, 4:5] / (x[:, 4:5] + 1e-4)
+
+
 def target_scale(name, scale):
     """Return the divisors of ux, uy, p, nut: 1 for "std", and U, U, U^2, U (U = inlet speed of the case) for "uinf"."""
     u = case_params(name)["U"]

@@ -3,7 +3,7 @@ import json
 
 import torch
 
-from data import load_gp, load_panel, load_parts, load_stats, model_inputs, rotate, surface_tokens, target_scale
+from data import load_gp, load_panel, load_parts, load_stats, model_inputs, no_slip_factor, rotate, surface_tokens, target_scale
 from model import build_model
 
 
@@ -42,6 +42,8 @@ def load_predictor(run_dir, gp_p=False):
             if gp_p:
                 fields[:, 2] = first[:, 2]
         fields = fields * target_scale(name, scale)
+        if cfg.get("no_slip"):
+            fields[:, :2] *= no_slip_factor(x0)
         if cfg.get("wind"):  # The model predicts ux, uy in the wind frame.
             fields[:, :2] = rotate(fields[:, :2], x0, back=True)
         return (fields, raw[:, 4:] * st["std_extra"] + st["mean_extra"]) if extra else fields

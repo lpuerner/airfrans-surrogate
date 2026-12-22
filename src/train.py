@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -18,7 +18,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from data import FIRST_FIELDS, PROCESSED, TASKS, load_case, load_gp, load_panel, load_parts, load_splits, load_stats, model_inputs, rotate, surface_tokens, target_scale
+from data import FIRST_FIELDS, PROCESSED, TASKS, load_case, load_gp, load_panel, load_parts, load_splits, load_stats, model_inputs, no_slip_factor, rotate, surface_tokens, target_scale
 from model import ACTIVATIONS, build_model
 
 
@@ -126,6 +126,8 @@ def main():
                     help="with --extra-targets: the loss uses the wall shear stress only. The model still has the output for the total pressure, do not use it")
     ap.add_argument("--gp", nargs="?", const="gp", default="", choices=["gp", "gp_no_neuralfoil"],
                     help="predict the correction of the Gaussian process fields, which are also inputs, only with --panel and --scale uinf. Run src/gp_field.py first. gp_no_neuralfoil: fields without the values of NeuralFoil")
+    ap.add_argument("--no-slip", action="store_true",
+                    help="multiply the predicted ux, uy by d / (d + 0.1 mm), d: distance from the surface. The velocity is then exactly 0 on the surface")
     ap.add_argument("--first-field", default="", choices=["", *FIRST_FIELDS],
                     help="add the corrected CL and CD as inputs (numbers), also the fixed-lift potential flow (lift), also its boundary layer, wake and nut (complete), only with --panel and --second. Run src/first_field.py first")
     ap.add_argument("--surface", action="store_true",
@@ -157,6 +159,8 @@ def main():
         ap.error("--gp needs --panel and --scale uinf, and it does not work with --extra-targets")
     if a.wind and (a.gp or a.first_field or a.body or a.panel_correction or a.extra_targets):
         ap.error("--wind does not work with --gp, --first-field, --body, --panel-correction and --extra-targets")
+    if a.no_slip and (a.gp or a.scale != "uinf"):
+        ap.error("--no-slip needs --scale uinf, and it does not work with --gp")
     if a.no_total_pressure and not a.extra_targets:
         ap.error("--no-total-pressure needs --extra-targets")
 
@@ -169,7 +173,7 @@ def main():
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
         if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
-            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
@@ -192,6 +196,16 @@ def main():
     def case_parts(c):
         return load_parts(c) if a.panel_correction else surface_tokens(c, load_case(c)[0], a.wind) if a.surface else None
     parts = {k: [None if (p := case_parts(c)) is None else torch.from_numpy(p).to(dev) for c in splits[k]] for k in ("train", "val")}
+
+    slip = {k: [torch.from_numpy(no_slip_factor(load_case(c)[0])).to(dev) for c in splits[k]] if a.no_slip else None for k in ("train", "val")}
+    offset = torch.from_numpy((np.array(st["mean_scaled"]) / st["std_scaled"])[:2].astype(np.float32)).to(dev) if a.no_slip else None
+
+    def forward(k, i, x, idx):
+        pred = model(x[idx], parts[k][i])
+        if not a.no_slip:
+            return pred
+        f = slip[k][i][idx]  # factor * (pred * std + mean), in normalized values.
+        return torch.cat([f * pred[:, :2] + (f - 1) * offset, pred[:, 2:]], 1)
 
     # With --gp, change the normalized correction to the normalization of the fields. The loss in the log is then comparable with the other runs.
     to_field = torch.from_numpy(st["std_scaled"] / st["std_field"]).to(dev) if a.gp else 1.0
@@ -240,7 +254,7 @@ def main():
                 x, y, s = train[i]
                 idx = random_nodes(len(x))
                 opt.zero_grad()
-                pred = model(x[idx], parts["train"][i])
+                pred = forward("train", i, x, idx)
                 loss = weight[i] * loss_fn(pred[:, :4], y[idx, :4], s[idx])
                 (loss + a.extra_targets * extra_loss_fn(pred, y[idx], s[idx], not a.no_total_pressure) if a.extra_targets else loss).backward()
                 opt.step()
@@ -250,7 +264,7 @@ def main():
 
             model.eval()
             with torch.no_grad():
-                val_loss = sum(loss_fn(model(x[i], p)[:, :4] * to_field, y[i] * to_field, s[i]).item() for (x, y, s), i, p in zip(val, val_idx, parts["val"])) / len(val) if val else float("nan")
+                val_loss = sum(loss_fn(forward("val", k, x, i)[:, :4] * to_field, y[i] * to_field, s[i]).item() for k, ((x, y, s), i) in enumerate(zip(val, val_idx))) / len(val) if val else float("nan")
             dt = time.time() - t
             f.write(f"{ep},{train_loss:.6f},{val_loss:.6f},{sched.get_last_lr()[0]:.2e},{dt:.1f}\n")
             f.flush()
