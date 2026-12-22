@@ -7,11 +7,12 @@ from data import load_gp, load_panel, load_parts, load_stats, model_inputs, no_s
 from model import build_model
 
 
-def load_predictor(run_dir, gp_p=False):
+def load_predictor(run_dir, gp_p=False, last=False):
     """Return (predict, checkpoint name, config). predict(name, inputs) gives ux, uy, p, nut of all nodes of one case.
 
     If the run has extra targets, predict(name, inputs, extra=True) gives (the 4 fields, the extra targets of forces.extra_targets).
     gp_p: use p of the Gaussian processes without the correction, only for a run with --gp.
+    last: use last.pt (last epoch) in place of best.pt (lowest validation loss).
     """
     cfg = json.loads((run_dir / "config.json").read_text())
     if cfg.get("model") == "mario":
@@ -20,7 +21,7 @@ def load_predictor(run_dir, gp_p=False):
     st = load_stats(run_dir / "stats.json")
     scale = cfg.get("scale", "std")
     mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
-    checkpoint = "best.pt" if (run_dir / "best.pt").exists() else "last.pt"
+    checkpoint = "best.pt" if (run_dir / "best.pt").exists() and not last else "last.pt"
     model = build_model(cfg, len(st["mean_in"]))
     model.load_state_dict(torch.load(run_dir / checkpoint, map_location="cpu"))
     dev = "cuda" if torch.cuda.is_available() else "cpu"

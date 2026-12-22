@@ -1,6 +1,6 @@
 """Evaluate a trained run on all nodes of the test set or the validation set: the fields, CD and CL.
 
-Usage: python src/evaluate.py --run mlp_test [--split test] [--gp-p] [--f1 neuralfoil | shape | physics]
+Usage: python src/evaluate.py --run mlp_test [--split test] [--gp-p] [--last] [--f1 neuralfoil | shape | physics]
 The metrics agree with the code of the authors: mean over the cases of the MSE of the normalized fields,
 with the volume nodes and the surface nodes apart.
 The metrics always use the standard normalization (--scale std), so that all runs are comparable.
@@ -13,7 +13,7 @@ lambda = s_field^2 / (s_field^2 + s_gp^2) for each case: s_gp is its standard de
 of the field values (ln CD, CL) of this run on the validation set. Thus an uncertain Gaussian process changes the fields less.
 With --extra-targets, F1 takes the friction drag from the predicted wall shear stress. Then the result is cd_direct in forces_<split>_f1_<gp>.json.
 Run the evaluation without --f1 with --split val first: it writes forces_val.csv, which gives s_field.
-Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p, with --f1: + _f1_<gp>):
+Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p, with --last: + _last, with --f1: + _f1_<gp>):
 - metrics_<split>.json (with the overfitting rate: validation loss / training loss, median of the last 25 epochs), forces_<split>.{json,csv,png}: the results of all cases together, and CD and CL of each case
 - cases_<split>.csv: the error of each case. near_wall_<split>.csv: the mean speed for each distance from the surface
 - loss.png, case_<n>_{reference,prediction,error}_airfoil.png
@@ -47,17 +47,19 @@ def main():
     ap.add_argument("--plots", type=int, default=2, help="number of cases to plot")
     ap.add_argument("--out", default="results/runs", help="folder of the run folders, for example the Google Drive folder")
     ap.add_argument("--gp-p", action="store_true", help="use p of the Gaussian processes without the correction, only for a run with --gp")
+    ap.add_argument("--last", action="store_true", help="use last.pt (last epoch) in place of best.pt (lowest validation loss)")
     ap.add_argument("--f1", choices=["neuralfoil", "shape", "physics"], help="correct CD and CL with the surface pressure (F1) with this Gaussian process. Use the Gaussian process of the training: neuralfoil (Track A), physics (Track B), shape (old Track B runs)")
     a = ap.parse_args()
     out = Path(a.out) / a.run
 
-    predict, checkpoint, cfg = load_predictor(out, a.gp_p)
+    predict, checkpoint, cfg = load_predictor(out, a.gp_p, a.last)
     if a.gp_p and not cfg.get("gp"):
         ap.error("--gp-p needs a run with --gp")
-    tag = a.split + ("_gp_p" if a.gp_p else "") + (f"_f1_{a.f1}" if a.f1 else "")
+    kind = ("_gp_p" if a.gp_p else "") + ("_last" if a.last else "")
+    tag = a.split + kind + (f"_f1_{a.f1}" if a.f1 else "")
     f1 = []
     if a.f1:
-        path = out / f"forces_val{'_gp_p' if a.gp_p else ''}.csv"
+        path = out / f"forces_val{kind}.csv"
         if not path.exists():
             ap.error(f"{path} does not exist. Run the evaluation with --split val (without --f1) first.")
         v = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf-8")

@@ -40,6 +40,17 @@ def part_influence(xy, parts):
     return u, torch.where(wake, w * up.abs() / (up ** 2 + 0.01 ** 2).sqrt(), w)
 
 
+class ResidualBlock(nn.Module):
+    """h + linear(act(film(norm(linear(h))))). film: the scale and the shift of the second network."""
+
+    def __init__(self, w, act, norm):
+        super().__init__()
+        self.first, self.norm, self.act, self.last = nn.Linear(w, w), norm_layer(norm, w), act(), nn.Linear(w, w)
+
+    def forward(self, h, film):
+        return h + self.last(self.act(film(self.norm(self.first(h)))))
+
+
 class PointwiseMLP(nn.Module):
     """Encoder 7-w-w-w/8, MLP w/8-w-w-w-w/8 with normalization, decoder w/8-w-w-4. The paper uses w = 64 and ReLU.
 
@@ -66,10 +77,16 @@ class PointwiseMLP(nn.Module):
     as the influence of a source decreases with the distance. This gives 16 more inputs of the main network,
     and the mean of the parts is an additional input of the second network. Both are 0 at the start.
     Set in_mean and in_std, because the distance needs the position in m.
+
+    residual: only with case_cols. The encoder and the middle part become n_in-w and 4 residual blocks of the width w.
+    There is no layer with w/8 values. The decoder is w-w-w-4.
+    nut_first: only with case_cols. A decoder of its own predicts nut first. The decoder of the other outputs reads this nut as one more input.
+    gate: column of p of the potential flow in the inputs. The output p is r + sigmoid(g) * p of the potential flow. The model predicts r and g
+    at each node. Set gate_scale and gate_shift: they change the normalized input to the normalization of the target.
     """
 
     def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu", case_cols=None, second_width=32,
-                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False):
+                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False, residual=False, nut_first=False, gate=None):
         super().__init__()
         w, z, act = width, width // 8, ACTIVATIONS[activation]
         self.case_cols = case_cols
@@ -82,14 +99,22 @@ class PointwiseMLP(nn.Module):
             self.register_buffer("in_mean", torch.zeros(n_in))
             self.register_buffer("in_std", torch.ones(n_in))
         n_in = len(self.node_cols) + (128 if fourier_cols else 0) + (3 if correction else 0) + (16 if surface else 0)
-        self.net = nn.Sequential(
-            *mlp([n_in, w, w, z], act),
-            *mlp([z, w, w, w, z], act, norm=norm),
-            *mlp([z, w, w, n_out], act),
-        )
+        assert case_cols or not (residual or nut_first), "residual and nut_first need the second network"
+        self.nut_first, self.gate = nut_first, gate
+        if gate is not None:
+            self.register_buffer("gate_scale", torch.ones(()))
+            self.register_buffer("gate_shift", torch.zeros(()))
+        if residual:
+            z, trunk = w, [nn.Linear(n_in, w), act(), *(ResidualBlock(w, act, norm) for _ in range(4))]
+        else:
+            trunk = [*mlp([n_in, w, w, z], act), *mlp([z, w, w, w, z], act, norm=norm)]
+        self.trunk = len(trunk)  # Number of layers before the decoder.
+        self.net = nn.Sequential(*trunk, *mlp([z + nut_first, w, w, n_out - nut_first + (gate is not None)], act))
+        if nut_first:
+            self.nut = nn.Sequential(*mlp([z, w, w, 1], act))
 
         if case_cols:
-            self.hidden = sum(isinstance(m, act) for m in self.net)
+            self.hidden = sum(isinstance(m, (act, ResidualBlock)) for m in [*self.net, *(self.nut if nut_first else [])])
             self.second = nn.Sequential(*mlp([len(case_cols) + (64 if surface else 0), second_width, second_width, 2 * w * self.hidden], act))
             nn.init.zeros_(self.second[-1].weight)
             nn.init.zeros_(self.second[-1].bias)
@@ -141,7 +166,15 @@ class PointwiseMLP(nn.Module):
             out.append(torch.einsum("nhp,phd->nhd", logit.softmax(-1), v).reshape(len(q), -1))
         return self.read(torch.cat(out)), t.mean(0)
 
-    def forward(self, x, parts=None):
+    def add_panel_p(self, x, out):
+        """Return ux, uy, p, ... with p = r + sigmoid(g) * p of the potential flow. g is the last column of out. The gate is 0.95 at the start (g = 0)."""
+        if self.gate is None:
+            return out
+        p = out[:, 2] + torch.sigmoid(out[:, -1] + 3) * (self.gate_scale * x[:, self.gate] + self.gate_shift)
+        return torch.cat([out[:, :2], p[:, None], out[:, 3:-1]], 1)
+
+    def forward(self, x, parts=None, cases=1):
+        """cases: number of cases in x. Each case has the same number of nodes, and the nodes of one case are together. More than 1 only with case_cols."""
         h = x[:, self.node_cols]
         if self.correction:
             h = torch.cat([h, self.extra_flow(x, parts)], 1)
@@ -153,15 +186,28 @@ class PointwiseMLP(nn.Module):
             angle = 2 * torch.pi * x[:, self.fourier_cols] @ self.frequencies
             h = torch.cat([h, angle.sin(), angle.cos()], 1)
         if not self.case_cols:
-            return self.net(h)
-        c = x[0, self.case_cols] if pooled is None else torch.cat([x[0, self.case_cols], pooled])
-        mod = iter(self.second(c).view(self.hidden, 2, -1))
-        for m in self.net:
-            if not isinstance(m, (nn.Linear, nn.BatchNorm1d, nn.LayerNorm)):  # Before each activation function.
-                scale, shift = next(mod)
-                h = (1 + scale) * h + shift
-            h = m(h)
-        return h
+            return self.add_panel_p(x, self.net(h))
+        c = x[::len(x) // cases, self.case_cols] if pooled is None else torch.cat([x[0, self.case_cols], pooled])[None]
+        mod = iter(self.second(c).view(cases, self.hidden, 2, -1).unbind(1))
+
+        def film(h):
+            scale, shift = next(mod).unbind(1)  # (cases, w) each.
+            return ((1 + scale[:, None]) * h.view(cases, -1, h.shape[1]) + shift[:, None]).flatten(0, 1)
+
+        def run(layers, h):
+            for m in layers:
+                if isinstance(m, ResidualBlock):
+                    h = m(h, film)
+                else:  # Scale and shift before each activation function.
+                    h = m(h if isinstance(m, (nn.Linear, nn.BatchNorm1d, nn.LayerNorm)) else film(h))
+            return h
+
+        h = run(self.net[:self.trunk], h)
+        if not self.nut_first:
+            return self.add_panel_p(x, run(self.net[self.trunk:], h))
+        nut = run(self.nut, h)
+        out = run(self.net[self.trunk:], torch.cat([h, nut], 1))
+        return self.add_panel_p(x, torch.cat([out[:, :3], nut, out[:, 3:]], 1))
 
 
 def build_model(cfg, n_in):
@@ -171,7 +217,9 @@ def build_model(cfg, n_in):
     return PointwiseMLP(n_in=n_in, n_out=7 if cfg.get("extra_targets") else 4, norm=cfg["norm"], width=cfg.get("width", 64), activation=cfg.get("activation", "relu"),
                         case_cols=cols if cfg.get("second") else None,
                         fourier_cols=[i for i in range(n_in) if i not in cols] if sigma else None, fourier_sigma=sigma,
-                        correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None, surface=cfg.get("surface", False))
+                        correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None, surface=cfg.get("surface", False),
+                        residual=cfg.get("residual", False), nut_first=cfg.get("nut_first", False),
+                        gate=9 + cfg.get("log_dist", False) if cfg.get("panel_p") else None)
 
 
 if __name__ == "__main__":  # Self-check of the second network and of the Fourier features.
@@ -222,4 +270,20 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
     assert (m(xs, tok) - m(xs, tok2)).abs().max() > 1e-5
     with torch.no_grad():
         assert torch.allclose(m.read_surface(xs, tok)[0][32768:], m.read_surface(xs[32768:], tok)[0], atol=1e-5)
+    # Mixed cases, residual blocks, nut first and the gate: the nodes of 3 cases together give the same values as each case alone.
+    new = {"norm": "layer", "width": 64, "activation": "gelu", "log_dist": True, "shape": True, "second": True, "panel": True}
+    xc = torch.randn(3, 20, 18)
+    for o in ({}, {"residual": True}, {"panel_p": True}, {"nut_first": True}, {"residual": True, "panel_p": True, "nut_first": True, "extra_targets": 0.25}):
+        k = build_model({**new, **o}, 18)
+        xc[:, :, k.case_cols] = xc[:, :1, k.case_cols]
+        nn.init.normal_(k.second[-1].weight, std=0.05)
+        together, alone = k(xc.flatten(0, 1), cases=3), torch.cat([k(v) for v in xc])
+        assert together.shape == (60, 7 if "extra_targets" in o else 4) and torch.allclose(together, alone, atol=1e-5), o
+        assert (k(xc[0]) - k(torch.where(torch.arange(18) == 17, xc[0] + 1, xc[0]))).abs().max() > 1e-4  # The values of the case have an effect.
+    k = build_model({**new, "panel_p": True}, 18)
+    nn.init.zeros_(k.net[-1].weight)
+    nn.init.zeros_(k.net[-1].bias)
+    k.gate_scale.fill_(2.0)
+    k.gate_shift.fill_(1.0)
+    assert k.gate == 10 and torch.allclose(k(xc[0])[:, 2], torch.sigmoid(torch.tensor(3.0)) * (2 * xc[0, :, 10] + 1))  # r = g = 0: p of the potential flow.
     print("ok,", sum(p.numel() for p in model.parameters()), "parameters with the second network,", sum(p.numel() for p in f.parameters()), "with Fourier features")

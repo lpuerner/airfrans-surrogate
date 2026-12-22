@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--mix-cases] [--residual] [--panel-p] [--nut-first] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -102,6 +102,17 @@ def extra_loss_fn(pred, y, surf, total_pressure=True):
     return loss
 
 
+def merge_cases(cases):
+    """Return (x, y, surf) of all cases in one tensor each, and (first node, number of nodes) of each case. The list becomes empty to save memory."""
+    size = torch.tensor([len(x) for x, _, _ in cases], device=cases[0][0].device)
+    start = size.cumsum(0) - size
+    merged = [torch.empty((int(size.sum()), *v.shape[1:]), dtype=v.dtype, device=v.device) for v in cases[0]]
+    for i in range(len(cases) - 1, -1, -1):
+        for big, v in zip(merged, cases.pop()):
+            big[start[i]:start[i] + size[i]] = v
+    return *merged, start, size
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--run", required=True)
@@ -128,6 +139,12 @@ def main():
                     help="predict the correction of the Gaussian process fields, which are also inputs, only with --panel and --scale uinf. Run src/gp_field.py first. gp_no_neuralfoil: fields without the values of NeuralFoil")
     ap.add_argument("--no-slip", action="store_true",
                     help="multiply the predicted ux, uy by d / (d + 0.1 mm), d: distance from the surface. The velocity is then exactly 0 on the surface")
+    ap.add_argument("--mix-cases", action="store_true",
+                    help="each step uses nodes of all training cases (the same total number of nodes and steps), only with --second and --norm layer")
+    ap.add_argument("--residual", action="store_true", help="4 residual blocks of the full width in place of the layers with width / 8 values, only with --second")
+    ap.add_argument("--panel-p", action="store_true",
+                    help="p = r + sigmoid(g) * p of the panel method, the model predicts r and g at each node, only with --panel and --scale uinf")
+    ap.add_argument("--nut-first", action="store_true", help="predict nut first, the other outputs read it, only with --second")
     ap.add_argument("--first-field", default="", choices=["", *FIRST_FIELDS],
                     help="add the corrected CL and CD as inputs (numbers), also the fixed-lift potential flow (lift), also its boundary layer, wake and nut (complete), only with --panel and --second. Run src/first_field.py first")
     ap.add_argument("--surface", action="store_true",
@@ -161,6 +178,12 @@ def main():
         ap.error("--wind does not work with --gp, --first-field, --body, --panel-correction and --extra-targets")
     if a.no_slip and (a.gp or a.scale != "uinf"):
         ap.error("--no-slip needs --scale uinf, and it does not work with --gp")
+    if (a.mix_cases or a.residual or a.nut_first) and not a.second:
+        ap.error("--mix-cases, --residual and --nut-first need --second")
+    if a.mix_cases and (a.norm != "layer" or a.gp or a.no_slip or a.surface or a.panel_correction):
+        ap.error("--mix-cases needs --norm layer, and it does not work with --gp, --no-slip, --surface and --panel-correction")
+    if a.panel_p and (not a.panel or a.scale != "uinf" or a.gp or a.wind):
+        ap.error("--panel-p needs --panel and --scale uinf, and it does not work with --gp and --wind")
     if a.no_total_pressure and not a.extra_targets:
         ap.error("--no-total-pressure needs --extra-targets")
 
@@ -173,7 +196,7 @@ def main():
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
         if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
-            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, "mix_cases": False, "residual": False, "panel_p": False, "nut_first": False, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
@@ -188,10 +211,13 @@ def main():
 
     st = load_stats(out / "stats.json")
     train = load_normalized(splits["train"], st, dev, a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field, a.wind)
-    val = load_normalized(splits["val"], st, dev, a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field, a.wind)
-
     if a.extra_targets:  # The validation loss uses the 4 fields only, so that all runs are comparable.
         train = add_extra_targets(train, splits["train"], st, dev)
+    if a.mix_cases:
+        train = merge_cases(train)
+        if dev == "cuda":
+            torch.cuda.empty_cache()  # Release the memory of the single cases before the validation set needs it.
+    val = load_normalized(splits["val"], st, dev, a.scale, a.log_dist, a.shape, a.direction, a.panel, a.boundary_layer, a.body, a.neuralfoil, a.gp, a.first_field, a.wind)
 
     def case_parts(c):
         return load_parts(c) if a.panel_correction else surface_tokens(c, load_case(c)[0], a.wind) if a.surface else None
@@ -209,7 +235,8 @@ def main():
 
     # With --gp, change the normalized correction to the normalization of the fields. The loss in the log is then comparable with the other runs.
     to_field = torch.from_numpy(st["std_scaled"] / st["std_field"]).to(dev) if a.gp else 1.0
-    weight = st["case_weight"].tolist() if a.gp else [1.0] * len(train)
+    n_train = len(splits["train"])
+    weight = st["case_weight"].tolist() if a.gp else [1.0] * n_train
 
     gen = torch.Generator(dev)
 
@@ -219,13 +246,16 @@ def main():
     # The val loss uses a fixed node subset per case, so that the values of the epochs are comparable.
     gen.manual_seed(a.seed)
     val_idx = [random_nodes(len(x)) for x, _, _ in val]
-    print(f"loaded {len(train)} training cases and {len(val)} validation cases on {dev} in {time.time() - t0:.0f} s", flush=True)
+    print(f"loaded {n_train} training cases and {len(val)} validation cases on {dev} in {time.time() - t0:.0f} s", flush=True)
 
     torch.manual_seed(a.seed)
     model = build_model(vars(a), len(st["mean_in"])).to(dev)
     if a.panel_correction or a.surface:
         model.in_mean.copy_(torch.from_numpy(st["mean_in"]))
         model.in_std.copy_(torch.from_numpy(st["std_in"]))
+    if a.panel_p:  # Input = (p - mean_in) / std_in, target = (p - mean_scaled) / std_scaled.
+        model.gate_scale.fill_(float(st["std_in"][model.gate] / st["std_scaled"][2]))
+        model.gate_shift.fill_(float((st["mean_in"][model.gate] - st["mean_scaled"][2]) / st["std_scaled"][2]))
     # Weight decay acts on the weight matrices only, not on the bias and the batch norm parameters.
     named = list(model.named_parameters())
     groups = [{"params": [q for n, q in named if q.ndim > 1 and not n.startswith("second.")], "weight_decay": a.weight_decay},
@@ -233,7 +263,7 @@ def main():
     if a.second:
         groups.append({"params": [q for n, q in named if q.ndim > 1 and n.startswith("second.")], "weight_decay": a.second_weight_decay})
     opt = torch.optim.AdamW(groups, lr=a.lr)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * len(train))
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=a.lr, total_steps=a.epochs * n_train)
     best, first, rows = float("inf"), 1, ["epoch,train_loss,val_loss,lr,epoch_time_s"]
     if ckpt:
         model.load_state_dict(ckpt["model"])
@@ -250,17 +280,23 @@ def main():
             gen.manual_seed(a.seed * 1_000_000 + ep)  # One seed per epoch: a continued run uses the same nodes as a run without a stop.
             model.train()
             total = torch.zeros((), device=dev)
-            for i in torch.randperm(len(train), generator=gen, device=dev).tolist():
-                x, y, s = train[i]
-                idx = random_nodes(len(x))
+            for i in torch.randperm(n_train, generator=gen, device=dev).tolist():
                 opt.zero_grad()
-                pred = forward("train", i, x, idx)
+                if a.mix_cases:  # The same number of random nodes from each case. i has no effect.
+                    x, y, s, start, size = train
+                    r = torch.rand(n_train, a.nodes // n_train, generator=gen, device=dev, dtype=torch.float64)
+                    idx = (start[:, None] + (r * size[:, None]).long()).flatten()
+                    pred = model(x[idx], cases=n_train)
+                else:
+                    x, y, s = train[i]
+                    idx = random_nodes(len(x))
+                    pred = forward("train", i, x, idx)
                 loss = weight[i] * loss_fn(pred[:, :4], y[idx, :4], s[idx])
                 (loss + a.extra_targets * extra_loss_fn(pred, y[idx], s[idx], not a.no_total_pressure) if a.extra_targets else loss).backward()
                 opt.step()
                 sched.step()
                 total += weight[i] * loss_fn(pred.detach() * to_field, y[idx] * to_field, s[idx]) if a.gp else loss.detach()
-            train_loss = total.item() / len(train)
+            train_loss = total.item() / n_train
 
             model.eval()
             with torch.no_grad():
