@@ -11,6 +11,7 @@ The raw data is necessary only for the plots of the cases. Use --plots 0 on Goog
 a mean of the field values and the values of the Gaussian process of src/correct_forces.py. The weight of the Gaussian process is
 lambda = s_field^2 / (s_field^2 + s_gp^2) for each case: s_gp is its standard deviation for the case (ln CD, CL), s_field the RMS error
 of the field values (ln CD, CL) of this run on the validation set. Thus an uncertain Gaussian process changes the fields less.
+With --extra-targets, F1 takes the friction drag from the predicted wall shear stress. Then the result is cd_direct in forces_<split>_f1_<gp>.json.
 Run the evaluation without --f1 with --split val first: it writes forces_val.csv, which gives s_field.
 Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p, with --f1: + _f1_<gp>):
 - metrics_<split>.json (with the overfitting rate: validation loss / training loss, median of the last 25 epochs), forces_<split>.{json,csv,png}: the results of all cases together, and CD and CL of each case
@@ -60,7 +61,10 @@ def main():
         if not path.exists():
             ap.error(f"{path} does not exist. Run the evaluation with --split val (without --f1) first.")
         v = np.genfromtxt(path, delimiter=",", names=True, dtype=None, encoding="utf-8")
-        cd_r, cd_p = v["cd_pressure_ref"] + v["cd_friction_ref"], v["cd_pressure_pred"] + v["cd_friction_pred"]
+        source = "cd_friction_direct" if cfg.get("extra_targets") else "cd_friction_pred"
+        if source not in v.dtype.names:
+            ap.error(f"{path} is from an old version. Run the evaluation with --split val (without --f1) again.")
+        cd_r, cd_p = v["cd_pressure_ref"] + v["cd_friction_ref"], v["cd_pressure_pred"] + v[source]
         ok = cd_p > 0
         s_cd, s_cl = np.sqrt(np.mean(np.log(cd_p[ok] / cd_r[ok]) ** 2)), np.sqrt(np.mean((v["cl_pred"] - v["cl_ref"]) ** 2))
         print(f"F1: RMS error of the field values on the validation set: ln CD {s_cd:.4f}, CL {s_cl:.4f}")
@@ -77,8 +81,12 @@ def main():
         x, y, s = load_case(c)
         pred = predict(c, x)  # Physical units.
         surface = Surface(c)
+        if cfg.get("extra_targets"):
+            friction.append(surface.friction_drag(predict(c, x, extra=True)[1][:, 1:]))
         if a.f1:
             cdp, cdf, cl_f = surface.coefficients(pred)
+            if friction:
+                cdf = friction[-1]
             cl_gp, cd_gp, sd_cl, sd_cd = load_corrected(c, a.f1, std=True)
             lam_cd, lam_cl = s_cd ** 2 / (s_cd ** 2 + sd_cd ** 2), s_cl ** 2 / (s_cl ** 2 + sd_cl ** 2)
             cd_f = cdp + cdf
@@ -88,10 +96,8 @@ def main():
             nodes, dp = surface.pressure_shift(cd_t - cd_f, cl_t - cl_f)
             pred[nodes, 2] += dp
             check = surface.coefficients(pred)
-            assert abs(check[0] + check[1] - cd_t) < 1e-6 * cd_t and abs(check[2] - cl_t) < 1e-6, c
+            assert abs(check[0] + cdf - cd_t) < 1e-6 * cd_t and abs(check[2] - cl_t) < 1e-6, c
             f1.append([lam_cd, lam_cl, np.abs(dp).max() / surface.q])
-        if cfg.get("extra_targets"):
-            friction.append(surface.friction_drag(predict(c, x, extra=True)[1][:, 1:]))
         pn = (pred - st["mean_out"]) / st["std_out"]
         yn = (y - st["mean_out"]) / st["std_out"]
         vol.append(((pn[~s] - yn[~s]) ** 2).mean(0))

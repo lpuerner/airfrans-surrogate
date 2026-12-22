@@ -108,8 +108,9 @@ def save_forces(out, split, names, v, run, task, friction=None, tag=None):
     friction: CD from the friction, from the wall shear stress that the model predicts directly (only with --extra-targets).
     """
     assert np.isfinite(v).all()
-    np.savetxt(out / f"forces_{tag or split}.csv", np.column_stack([names, v.round(6)]), fmt="%s", delimiter=",", comments="",
-               header="case,cd_pressure_ref,cd_friction_ref,cl_ref,cd_pressure_pred,cd_friction_pred,cl_pred")
+    table = v if friction is None else np.column_stack([v, friction])
+    np.savetxt(out / f"forces_{tag or split}.csv", np.column_stack([names, table.round(6)]), fmt="%s", delimiter=",", comments="",
+               header="case,cd_pressure_ref,cd_friction_ref,cl_ref,cd_pressure_pred,cd_friction_pred,cl_pred" + ("" if friction is None else ",cd_friction_direct"))
     cd, cl = (v[:, 0] + v[:, 1], v[:, 3] + v[:, 4]), (v[:, 2], v[:, 5])
     res = {"split": split, "cases": len(names), "cd": scores(*cd), "cl": scores(*cl),
            "cd_pressure": scores(v[:, 0], v[:, 3]), "cd_friction": scores(v[:, 1], v[:, 4])}
