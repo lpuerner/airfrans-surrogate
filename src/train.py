@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--mix-cases] [--residual] [--panel-p] [--nut-first] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--mix-cases] [--residual] [--panel-p] [--nut-first] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--second-dropout 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -157,6 +157,7 @@ def main():
     ap.add_argument("--second", action="store_true",
                     help="a small second network reads U_inf and the shape inputs, and scales and shifts each hidden neuron of the main network")
     ap.add_argument("--second-weight-decay", type=float, default=0.0, help="AdamW weight decay for the second network only")
+    ap.add_argument("--second-dropout", type=float, default=0.0, help="part of the hidden values of the second network that is 0 in a training step")
     ap.add_argument("--weight-decay", type=float, default=0.0, help="AdamW weight decay (0: same as Adam, as in the paper)")
     ap.add_argument("--epochs", type=int, default=20)
     ap.add_argument("--nodes", type=int, default=32000, help="random nodes per case and step")
@@ -180,6 +181,8 @@ def main():
         ap.error("--no-slip needs --scale uinf, and it does not work with --gp")
     if (a.mix_cases or a.residual or a.nut_first) and not a.second:
         ap.error("--mix-cases, --residual and --nut-first need --second")
+    if a.second_dropout and not a.second:
+        ap.error("--second-dropout needs --second")
     if a.mix_cases and (a.norm != "layer" or a.gp or a.no_slip or a.surface or a.panel_correction):
         ap.error("--mix-cases needs --norm layer, and it does not work with --gp, --no-slip, --surface and --panel-correction")
     if a.panel_p and (not a.panel or a.scale != "uinf" or a.gp or a.wind):
@@ -196,7 +199,7 @@ def main():
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
         if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
-            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, "mix_cases": False, "residual": False, "panel_p": False, "nut_first": False, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, "mix_cases": False, "residual": False, "panel_p": False, "nut_first": False, "second_dropout": 0.0, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
@@ -278,6 +281,8 @@ def main():
         for ep in range(first, a.epochs + 1):
             t = time.time()
             gen.manual_seed(a.seed * 1_000_000 + ep)  # One seed per epoch: a continued run uses the same nodes as a run without a stop.
+            if a.second_dropout:
+                torch.manual_seed(a.seed * 1_000_000 + ep)  # A continued run then uses the same dropout.
             model.train()
             total = torch.zeros((), device=dev)
             for i in torch.randperm(n_train, generator=gen, device=dev).tolist():

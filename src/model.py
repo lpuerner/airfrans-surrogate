@@ -13,10 +13,10 @@ def norm_layer(kind, n):
     return nn.BatchNorm1d(n, track_running_stats=False) if kind == "batch" else nn.LayerNorm(n)
 
 
-def mlp(sizes, act, norm=None):
+def mlp(sizes, act, norm=None, dropout=0.0):
     layers = []
     for a, b in zip(sizes[:-2], sizes[1:-1]):
-        layers += [nn.Linear(a, b)] + ([norm_layer(norm, b)] if norm else []) + [act()]
+        layers += [nn.Linear(a, b)] + ([norm_layer(norm, b)] if norm else []) + [act()] + ([nn.Dropout(dropout)] if dropout else [])
     return layers + [nn.Linear(sizes[-2], sizes[-1])]  # No normalization and no activation after the last layer.
 
 
@@ -83,10 +83,11 @@ class PointwiseMLP(nn.Module):
     nut_first: only with case_cols. A decoder of its own predicts nut first. The decoder of the other outputs reads this nut as one more input.
     gate: column of p of the potential flow in the inputs. The output p is r + sigmoid(g) * p of the potential flow. The model predicts r and g
     at each node. Set gate_scale and gate_shift: they change the normalized input to the normalization of the target.
+    second_dropout: part of the hidden values of the second network that is 0 in a training step. Each case gets its own random selection.
     """
 
     def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu", case_cols=None, second_width=32,
-                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False, residual=False, nut_first=False, gate=None):
+                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False, residual=False, nut_first=False, gate=None, second_dropout=0.0):
         super().__init__()
         w, z, act = width, width // 8, ACTIVATIONS[activation]
         self.case_cols = case_cols
@@ -115,7 +116,7 @@ class PointwiseMLP(nn.Module):
 
         if case_cols:
             self.hidden = sum(isinstance(m, (act, ResidualBlock)) for m in [*self.net, *(self.nut if nut_first else [])])
-            self.second = nn.Sequential(*mlp([len(case_cols) + (64 if surface else 0), second_width, second_width, 2 * w * self.hidden], act))
+            self.second = nn.Sequential(*mlp([len(case_cols) + (64 if surface else 0), second_width, second_width, 2 * w * self.hidden], act, dropout=second_dropout))
             nn.init.zeros_(self.second[-1].weight)
             nn.init.zeros_(self.second[-1].bias)
         if correction:
@@ -219,7 +220,7 @@ def build_model(cfg, n_in):
                         fourier_cols=[i for i in range(n_in) if i not in cols] if sigma else None, fourier_sigma=sigma,
                         correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None, surface=cfg.get("surface", False),
                         residual=cfg.get("residual", False), nut_first=cfg.get("nut_first", False),
-                        gate=9 + cfg.get("log_dist", False) if cfg.get("panel_p") else None)
+                        gate=9 + cfg.get("log_dist", False) if cfg.get("panel_p") else None, second_dropout=cfg.get("second_dropout", 0.0))
 
 
 if __name__ == "__main__":  # Self-check of the second network and of the Fourier features.
@@ -280,6 +281,15 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
         together, alone = k(xc.flatten(0, 1), cases=3), torch.cat([k(v) for v in xc])
         assert together.shape == (60, 7 if "extra_targets" in o else 4) and torch.allclose(together, alone, atol=1e-5), o
         assert (k(xc[0]) - k(torch.where(torch.arange(18) == 17, xc[0] + 1, xc[0]))).abs().max() > 1e-4  # The values of the case have an effect.
+    # Dropout: it changes the prediction in the training only, and the cases get different selections.
+    k = build_model({**new, "second_dropout": 0.5}, 18)
+    nn.init.normal_(k.second[-1].weight, std=0.05)
+    two = xc[:1].expand(2, -1, -1).flatten(0, 1)
+    a, b = k(two, cases=2).chunk(2)
+    assert (a - b).abs().max() > 1e-4
+    k.eval()
+    a, b = k(two, cases=2).chunk(2)
+    assert torch.allclose(a, b, atol=1e-6)
     k = build_model({**new, "panel_p": True}, 18)
     nn.init.zeros_(k.net[-1].weight)
     nn.init.zeros_(k.net[-1].bias)
