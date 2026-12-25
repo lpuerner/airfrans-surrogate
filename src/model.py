@@ -1,4 +1,6 @@
 """Pointwise MLP surrogate model (default: same layout as the MLP in the code of the AirfRANS authors, about 20k parameters)."""
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -83,11 +85,13 @@ class PointwiseMLP(nn.Module):
     nut_first: only with case_cols. A decoder of its own predicts nut first. The decoder of the other outputs reads this nut as one more input.
     gate: column of p of the potential flow in the inputs. The output p is r + sigmoid(g) * p of the potential flow. The model predicts r and g
     at each node. Set gate_scale and gate_shift: they change the normalized input to the normalization of the target.
+    rule: column of log10(CD) in the inputs. The model predicts r, and nut / U_inf = r * (CD / typical CD of the training set) ^ n for each case.
+    CD sets the momentum thickness of the wake, theta = CD / 2, and thus the level of nut. Set rule_power and rule_shift for the normalized values.
     second_dropout: part of the hidden values of the second network that is 0 in a training step. Each case gets its own random selection.
     """
 
     def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu", case_cols=None, second_width=32,
-                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False, residual=False, nut_first=False, gate=None, second_dropout=0.0):
+                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False, residual=False, nut_first=False, gate=None, rule=None, second_dropout=0.0):
         super().__init__()
         w, z, act = width, width // 8, ACTIVATIONS[activation]
         self.case_cols = case_cols
@@ -101,7 +105,10 @@ class PointwiseMLP(nn.Module):
             self.register_buffer("in_std", torch.ones(n_in))
         n_in = len(self.node_cols) + (128 if fourier_cols else 0) + (3 if correction else 0) + (16 if surface else 0)
         assert case_cols or not (residual or nut_first), "residual and nut_first need the second network"
-        self.nut_first, self.gate = nut_first, gate
+        self.nut_first, self.gate, self.rule = nut_first, gate, rule
+        if rule is not None:
+            self.register_buffer("rule_power", torch.zeros(()))
+            self.register_buffer("rule_shift", torch.zeros(()))
         if gate is not None:
             self.register_buffer("gate_scale", torch.ones(()))
             self.register_buffer("gate_shift", torch.zeros(()))
@@ -174,7 +181,18 @@ class PointwiseMLP(nn.Module):
         p = out[:, 2] + torch.sigmoid(out[:, -1] + 3) * (self.gate_scale * x[:, self.gate] + self.gate_shift)
         return torch.cat([out[:, :2], p[:, None], out[:, 3:-1]], 1)
 
+    def add_nut_rule(self, x, out):
+        """Return the outputs with nut = f * r in physical units. f is 1 for a case with the mean log10(CD) of the training set."""
+        if self.rule is None:
+            return out
+        f = torch.exp(self.rule_power * x[:, self.rule])
+        return torch.cat([out[:, :3], (f * out[:, 3] + (f - 1) * self.rule_shift)[:, None], out[:, 4:]], 1)
+
     def forward(self, x, parts=None, cases=1):
+        """Return the normalized outputs, see predict_raw for the arguments."""
+        return self.add_nut_rule(x, self.add_panel_p(x, self.predict_raw(x, parts, cases)))
+
+    def predict_raw(self, x, parts, cases):
         """cases: number of cases in x. Each case has the same number of nodes, and the nodes of one case are together. More than 1 only with case_cols."""
         h = x[:, self.node_cols]
         if self.correction:
@@ -187,7 +205,7 @@ class PointwiseMLP(nn.Module):
             angle = 2 * torch.pi * x[:, self.fourier_cols] @ self.frequencies
             h = torch.cat([h, angle.sin(), angle.cos()], 1)
         if not self.case_cols:
-            return self.add_panel_p(x, self.net(h))
+            return self.net(h)
         c = x[::len(x) // cases, self.case_cols] if pooled is None else torch.cat([x[0, self.case_cols], pooled])[None]
         mod = iter(self.second(c).view(cases, self.hidden, 2, -1).unbind(1))
 
@@ -205,10 +223,10 @@ class PointwiseMLP(nn.Module):
 
         h = run(self.net[:self.trunk], h)
         if not self.nut_first:
-            return self.add_panel_p(x, run(self.net[self.trunk:], h))
+            return run(self.net[self.trunk:], h)
         nut = run(self.nut, h)
         out = run(self.net[self.trunk:], torch.cat([h, nut], 1))
-        return self.add_panel_p(x, torch.cat([out[:, :3], nut, out[:, 3:]], 1))
+        return torch.cat([out[:, :3], nut, out[:, 3:]], 1)
 
 
 def build_model(cfg, n_in):
@@ -220,7 +238,8 @@ def build_model(cfg, n_in):
                         fourier_cols=[i for i in range(n_in) if i not in cols] if sigma else None, fourier_sigma=sigma,
                         correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None, surface=cfg.get("surface", False),
                         residual=cfg.get("residual", False), nut_first=cfg.get("nut_first", False),
-                        gate=9 + cfg.get("log_dist", False) if cfg.get("panel_p") else None, second_dropout=cfg.get("second_dropout", 0.0))
+                        gate=9 + cfg.get("log_dist", False) if cfg.get("panel_p") else None,
+                        rule=n_in - (5 if cfg["first_field"].startswith("layer") else 1) if cfg.get("nut_rule") else None, second_dropout=cfg.get("second_dropout", 0.0))
 
 
 if __name__ == "__main__":  # Self-check of the second network and of the Fourier features.
@@ -296,4 +315,17 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
     k.gate_scale.fill_(2.0)
     k.gate_shift.fill_(1.0)
     assert k.gate == 10 and torch.allclose(k(xc[0])[:, 2], torch.sigmoid(torch.tensor(3.0)) * (2 * xc[0, :, 10] + 1))  # r = g = 0: p of the potential flow.
+    # nut rule: the column of CD, no effect at the mean CD, and the same result as the formula in physical units.
+    assert build_model({**new, "first_field": "numbers_physics", "nut_rule": 1.7}, 20).rule == 19
+    k = build_model({**new, "first_field": "layer_physics", "nut_rule": 1.7, "panel_p": True}, 24)
+    xr, (m, s, sc) = torch.randn(20, 24), (2e-4, 5e-4, 0.15)  # Mean and standard deviation of nut / U_inf, standard deviation of log10(CD).
+    k.rule_power.fill_(1.7 * math.log(10) * sc)
+    k.rule_shift.fill_(m / s)
+    xr[:, k.case_cols] = xr[0, k.case_cols]
+    for z in (0.0, 2.0):
+        xr[:, 19] = z
+        ruled, rule, k.rule = k(xr), k.rule, None
+        free, k.rule = k(xr), rule
+        assert rule == 19 and torch.equal(ruled[:, :3], free[:, :3])
+        assert torch.allclose(ruled[:, 3] * s + m, (free[:, 3] * s + m) * 10 ** (1.7 * z * sc), rtol=1e-4, atol=1e-8)
     print("ok,", sum(p.numel() for p in model.parameters()), "parameters with the second network,", sum(p.numel() for p in f.parameters()), "with Fourier features")

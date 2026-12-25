@@ -1,10 +1,31 @@
 """Load a trained run and predict the fields of a case in physical units."""
 import json
 
+import numpy as np
 import torch
 
 from data import load_gp, load_panel, load_parts, load_stats, model_inputs, no_slip_factor, rotate, surface_tokens, target_scale
 from model import build_model
+
+
+def load_ensemble(run_dir, cfg, last):
+    """Return (predict, checkpoint names) of several runs: the mean of the runs with a long training, moved to the safe run where the two are very different.
+
+    The long trainings are more exact in most cases, the safe run (short training) has no very large errors in unusual cases.
+    A large difference d shows an unusual case, thus the reference solution is not necessary: prediction = mean - w * d, w = d^2 / (d^2 + limit^2),
+    for each node and each field, with the standard normalization.
+    run_dir contains stats.json of one of the runs, and config.json with "model": "ensemble", "task", "runs": the names of the long runs and
+    "safe": the name of the safe run (all in the parent folder), and "limit": 0.4 (selected on the validation set).
+    """
+    runs = [load_predictor(run_dir.parent / r, last=last)[:2] for r in [*cfg["runs"], cfg["safe"]]]
+    std = load_stats(run_dir / "stats.json")["std_out"]
+
+    def predict(name, x):
+        *long, safe = (p(name, x) for p, _ in runs)
+        mean = np.mean(long, 0)
+        d = (mean - safe) / std
+        return mean - d ** 3 / (d ** 2 + cfg["limit"] ** 2) * std
+    return predict, " + ".join(c for _, c in runs)
 
 
 def load_predictor(run_dir, gp_p=False, last=False):
@@ -18,6 +39,8 @@ def load_predictor(run_dir, gp_p=False, last=False):
     if cfg.get("model") == "mario":
         from mario import load_mario
         return *load_mario(), cfg
+    if cfg.get("model") == "ensemble":
+        return *load_ensemble(run_dir, cfg, last), cfg
     st = load_stats(run_dir / "stats.json")
     scale = cfg.get("scale", "std")
     mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])

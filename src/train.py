@@ -1,6 +1,6 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--mix-cases] [--residual] [--panel-p] [--nut-first] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--second-dropout 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--mix-cases] [--residual] [--panel-p] [--nut-first] [--nut-rule 0] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--second-dropout 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
@@ -145,6 +145,8 @@ def main():
     ap.add_argument("--panel-p", action="store_true",
                     help="p = r + sigmoid(g) * p of the panel method, the model predicts r and g at each node, only with --panel and --scale uinf")
     ap.add_argument("--nut-first", action="store_true", help="predict nut first, the other outputs read it, only with --second")
+    ap.add_argument("--nut-rule", type=float, default=0.0,
+                    help="nut = r * U_inf * CD^n, the model predicts r and the corrected CD is an input, value: n (0: no rule; 1.7: fit of the training set), only with --first-field and --scale uinf")
     ap.add_argument("--first-field", default="", choices=["", *FIRST_FIELDS],
                     help="add the corrected CL and CD as inputs (numbers), also the fixed-lift potential flow (lift), also its boundary layer, wake and nut (complete), only with --panel and --second. Run src/first_field.py first")
     ap.add_argument("--surface", action="store_true",
@@ -187,6 +189,8 @@ def main():
         ap.error("--mix-cases needs --norm layer, and it does not work with --gp, --no-slip, --surface and --panel-correction")
     if a.panel_p and (not a.panel or a.scale != "uinf" or a.gp or a.wind):
         ap.error("--panel-p needs --panel and --scale uinf, and it does not work with --gp and --wind")
+    if a.nut_rule and (not a.first_field or a.scale != "uinf" or a.gp):
+        ap.error("--nut-rule needs --first-field and --scale uinf, and it does not work with --gp")
     if a.no_total_pressure and not a.extra_targets:
         ap.error("--no-total-pressure needs --extra-targets")
 
@@ -199,7 +203,7 @@ def main():
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
         if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
-            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, "mix_cases": False, "residual": False, "panel_p": False, "nut_first": False, "second_dropout": 0.0, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, "mix_cases": False, "residual": False, "panel_p": False, "nut_first": False, "nut_rule": 0.0, "second_dropout": 0.0, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
@@ -259,6 +263,9 @@ def main():
     if a.panel_p:  # Input = (p - mean_in) / std_in, target = (p - mean_scaled) / std_scaled.
         model.gate_scale.fill_(float(st["std_in"][model.gate] / st["std_scaled"][2]))
         model.gate_shift.fill_(float((st["mean_in"][model.gate] - st["mean_scaled"][2]) / st["std_scaled"][2]))
+    if a.nut_rule:  # CD^n for the normalized log10(CD), and mean / standard deviation of nut / U_inf.
+        model.rule_power.fill_(float(a.nut_rule * np.log(10) * st["std_in"][model.rule]))
+        model.rule_shift.fill_(float(st["mean_scaled"][3] / st["std_scaled"][3]))
     # Weight decay acts on the weight matrices only, not on the bias and the batch norm parameters.
     named = list(model.named_parameters())
     groups = [{"params": [q for n, q in named if q.ndim > 1 and not n.startswith("second.")], "weight_decay": a.weight_decay},
