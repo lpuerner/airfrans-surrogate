@@ -88,6 +88,7 @@ class PointwiseMLP(nn.Module):
     rule: column of log10(CD) in the inputs. The model predicts r, and nut / U_inf = r * (CD / typical CD of the training set) ^ n for each case.
     CD sets the momentum thickness of the wake, theta = CD / 2, and thus the level of nut. Set rule_power and rule_shift for the normalized values.
     nut_log: the model predicts ln(1 + nut / nu) with the mean 0 and the standard deviation 1, as GLOBE (Sharpe 2025). A very high nut then has less weight in the loss.
+    With rule, the model predicts the logarithm of r / nu, and forward changes it to the logarithm of nut / nu.
     CAUTION: In the training mode, forward returns this logarithm. In the evaluation mode, forward returns the usual normalized nut.
     Set log_stats (mean and standard deviation of nut / U_inf, then of the logarithm) and u_stats (mean, then standard deviation of the 2 inputs of U_inf).
     second_dropout: part of the hidden values of the second network that is 0 in a training step. Each case gets its own random selection.
@@ -193,6 +194,11 @@ class PointwiseMLP(nn.Module):
         if self.rule is None:
             return out
         f = torch.exp(self.rule_power * x[:, self.rule])
+        if self.nut_log:  # ln(1 + f * r / nu) from ln(1 + r / nu). A value below 0 has no meaning: use a straight line there, so that the result is finite.
+            log_m, log_s = self.log_stats[2:]
+            r = out[:, 3] * log_s + log_m
+            r = torch.where(r > 0, torch.log1p(f * torch.expm1(r.clamp(min=0))), f * r)
+            return torch.cat([out[:, :3], ((r - log_m) / log_s)[:, None], out[:, 4:]], 1)
         return torch.cat([out[:, :3], (f * out[:, 3] + (f - 1) * self.rule_shift)[:, None], out[:, 4:]], 1)
 
     def speed(self, x):
@@ -362,4 +368,17 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
     assert torch.allclose(log * 1.5 + 2, torch.log(1 + nut * speed / NU), rtol=1e-4) and torch.allclose(k.from_log(xl, log), (nut - m) / s, atol=1e-6)
     a, b = k.train()(xl), k.eval()(xl)
     assert torch.equal(a[:, :3], b[:, :3]) and torch.allclose(k.from_log(xl, a[:, 3]), b[:, 3])
+    # nut rule + logarithm of nut: nut / nu changes by the factor of the rule, also in the training mode.
+    k = build_model({**new, "first_field": "layer_physics", "nut_rule": 1.7, "nut_log": True}, 24)
+    k.log_stats.copy_(torch.tensor([m, s, 2.0, 1.5]))
+    k.u_stats.copy_(torch.tensor([[60.0, 0.0], [15.0, 5.0]]))
+    k.rule_power.fill_(1.7 * math.log(10) * sc)
+    k.double()
+    for z in (-2.0, 0.0, 2.0):
+        xr[:, 19] = z
+        for mode in (k.train(), k.eval()):
+            ruled, rule, k.rule = mode(xr.double()), k.rule, None
+            free, k.rule = mode(xr.double()), rule
+            a, b = ((torch.expm1(v[:, 3] * 1.5 + 2) if k.training else v[:, 3] * s + m) for v in (ruled, free))
+            assert (b > 0).all() and torch.allclose(a, b * 10 ** (1.7 * z * sc), rtol=1e-4) and torch.equal(ruled[:, :3], free[:, :3])
     print("ok,", sum(p.numel() for p in model.parameters()), "parameters with the second network,", sum(p.numel() for p in f.parameters()), "with Fourier features")

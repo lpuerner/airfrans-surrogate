@@ -1,6 +1,6 @@
 """Evaluate a trained run on all nodes of the test set or the validation set: the fields, CD and CL.
 
-Usage: python src/evaluate.py --run mlp_test [--split test] [--gp-p] [--last] [--f1 neuralfoil | shape | physics]
+Usage: python src/evaluate.py --run mlp_test [--split test] [--gp-p] [--last] [--slope-correction fit | output] [--f1 neuralfoil | shape | physics]
 The metrics agree with the code of the authors: mean over the cases of the MSE of the normalized fields,
 with the volume nodes and the surface nodes apart.
 The metrics always use the standard normalization (--scale std), so that all runs are comparable.
@@ -12,10 +12,13 @@ a mean of the field values and the values of the Gaussian process of src/correct
 lambda = s_field^2 / (s_field^2 + s_gp^2) for each case: s_gp is its standard deviation for the case (ln CD, CL), s_field the RMS error
 of the field values (ln CD, CL) of this run on the validation set. Thus an uncertain Gaussian process changes the fields less.
 With --extra-targets, F1 takes the friction drag from the predicted wall shear stress. Then the result is cd_direct in forces_<split>_f1_<gp>.json.
+--slope-correction: calculate the velocity of the first nodes above the surface again (Surface.slope_correction in src/forces.py), before F1.
 Run the evaluation without --f1 with --split val first: it writes forces_val.csv, which gives s_field.
-Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p, with --last: + _last, with --f1: + _f1_<gp>):
+Output in results/runs/<run>/ (<split> = val or test, with --gp-p: val_gp_p or test_gp_p, with --last: + _last, with --slope-correction: + _slope or _slope_output, with --f1: + _f1_<gp>):
 - metrics_<split>.json (with the overfitting rate: validation loss / training loss, median of the last 25 epochs), forces_<split>.{json,csv,png}: the results of all cases together, and CD and CL of each case
-- cases_<split>.csv: the error of each case. near_wall_<split>.csv: the mean speed for each distance from the surface
+  metrics_<split>.json also has the field errors and the velocity profiles (R2) of FluidsBench. The profiles need data/processed/profiles/ (src/prepare_surface.py)
+- cases_<split>.csv: the error of each case. ..._rel_l2_percent: relative L2 error in % as in the score of FluidsBench: velocity and p at all nodes,
+  p at the surface and the wall shear stress (from the velocity) with length weights. wall_shear_equal: equal weights of the surface nodes. near_wall_<split>.csv: the mean speed for each distance from the surface
 - loss.png, case_<n>_{reference,prediction,error}_airfoil.png
 """
 import argparse
@@ -28,7 +31,7 @@ import numpy as np
 import pyvista as pv
 
 from data import RAW, TARGETS, case_params, crop_mask, load_case, load_corrected, load_reference_forces, load_splits, load_stats, overfitting_rate
-from forces import Surface, save_forces
+from forces import FIELD_ERRORS, PROFILE_AT, Surface, profile_r2, save_forces, velocity_profiles
 from predict import load_predictor
 
 matplotlib.use("Agg")
@@ -48,14 +51,16 @@ def main():
     ap.add_argument("--out", default="results/runs", help="folder of the run folders, for example the Google Drive folder")
     ap.add_argument("--gp-p", action="store_true", help="use p of the Gaussian processes without the correction, only for a run with --gp")
     ap.add_argument("--last", action="store_true", help="use last.pt (last epoch) in place of best.pt (lowest validation loss)")
+    ap.add_argument("--slope-correction", default="", choices=["fit", "output"],
+                    help="slope correction of the velocity near the surface. fit: wall shear stress from the predicted velocity, output: predicted wall shear stress, only for a run with --extra-targets")
     ap.add_argument("--f1", choices=["neuralfoil", "shape", "physics"], help="correct CD and CL with the surface pressure (F1) with this Gaussian process. Use the Gaussian process of the training: neuralfoil (Track A), physics (Track B), shape (old Track B runs)")
     a = ap.parse_args()
     out = Path(a.out) / a.run
 
-    predict, checkpoint, cfg = load_predictor(out, a.gp_p, a.last)
+    predict, checkpoint, cfg = load_predictor(out, a.gp_p, a.last, a.slope_correction)
     if a.gp_p and not cfg.get("gp"):
         ap.error("--gp-p needs a run with --gp")
-    kind = ("_gp_p" if a.gp_p else "") + ("_last" if a.last else "")
+    kind = ("_gp_p" if a.gp_p else "") + ("_last" if a.last else "") + {"": "", "fit": "_slope", "output": "_slope_output"}[a.slope_correction]
     tag = a.split + kind + (f"_f1_{a.f1}" if a.f1 else "")
     f1 = []
     if a.f1:
@@ -78,7 +83,7 @@ def main():
     ref = load_reference_forces()
     bins = np.logspace(-6, -1, 21)  # Distance from the surface in m.
     count, speed = np.zeros(20), np.zeros((2, 20))
-    vol, surf_err, forces, friction, negative, ranges = [], [], [], [], [], {k: [np.inf, -np.inf, np.inf, -np.inf] for k in TARGETS}
+    vol, surf_err, rel, forces, friction, negative, profiles, ranges = [], [], [], [], [], [], [], {k: [np.inf, -np.inf, np.inf, -np.inf] for k in TARGETS}
     for n, c in enumerate(names):
         x, y, s = load_case(c)
         pred = predict(c, x)  # Physical units.
@@ -104,6 +109,8 @@ def main():
         yn = (y - st["mean_out"]) / st["std_out"]
         vol.append(((pn[~s] - yn[~s]) ** 2).mean(0))
         surf_err.append(((pn[s] - yn[s]) ** 2).mean(0))
+        rel.append(surface.fluidsbench_errors(y, pred))
+        profiles.append([velocity_profiles(c, f) for f in (y, pred)])
         forces.append([*ref[c], *surface.coefficients(pred)])
         negative.append((pred[:, 3] < 0).mean())
         b = np.digitize(x[:, 4], bins) - 1
@@ -122,8 +129,8 @@ def main():
             for kind, f in [("reference", y), ("prediction", pred), ("error", pred - y)]:
                 plot_fields(xy, quads, dict(zip(TARGETS, f.T)), VIEWS[1], out / f"case_{n}_{kind}_airfoil.png")
 
-    np.savetxt(out / f"cases_{tag}.csv", np.column_stack([names, np.column_stack([vol, surf_err, negative]).round(8)]), fmt="%s", delimiter=",",
-               comments="", header="case," + ",".join(TARGETS) + "," + ",".join(f"{k}_surface" for k in TARGETS) + ",share_negative_nut")
+    np.savetxt(out / f"cases_{tag}.csv", np.column_stack([names, np.column_stack([vol, surf_err, negative, rel]).round(8)]), fmt="%s", delimiter=",",
+               comments="", header="case," + ",".join(TARGETS) + "," + ",".join(f"{k}_surface" for k in TARGETS) + ",share_negative_nut," + ",".join(FIELD_ERRORS))
     ok = count > 0
     np.savetxt(out / f"near_wall_{tag}.csv", np.column_stack([np.sqrt(bins[1:] * bins[:-1])[ok] * 1e6, (speed[:, ok] / count[ok]).T]), fmt="%.6g",
                delimiter=",", comments="", header="distance_um,reference,prediction")
@@ -131,7 +138,14 @@ def main():
     metrics = {"task": cfg["task"], "checkpoint": checkpoint, "split": a.split, "cases": len(names),
                "mse_volume_normalized": dict(zip(TARGETS, vol.round(6).tolist())),
                "mse_surface_normalized": dict(zip(TARGETS, surf_err.round(6).tolist())),
+               **{k: {"mean": round(float(np.mean(v)), 3), "median": round(float(np.median(v)), 3)}
+                  for k, v in zip(FIELD_ERRORS, np.transpose(rel))},
                "ranges_reference_min_max_prediction_min_max": {k: [float(v) for v in r] for k, r in ranges.items()}}
+    if any(r is None for r, _ in profiles):
+        print("No R2 of the velocity profiles: data/processed/profiles/ is not complete. Run: python src/prepare_surface.py")
+    else:
+        r2 = profile_r2(*np.swapaxes(profiles, 0, 1))
+        metrics["velocity_profile_r2"] = {"mean": round(float(np.clip(r2, 0, 1).mean()), 5), **{f"{k}_x{at:.2f}": round(float(v), 5) for at, row in zip(PROFILE_AT, r2) for k, v in zip(("ux", "uy"), row)}}
     if cfg["task"] == "scarce":
         metrics["paper_mlp_scarce_test"] = PAPER_MLP_SCARCE
     if a.f1:

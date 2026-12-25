@@ -10,14 +10,43 @@ import json
 import matplotlib
 import numpy as np
 import pyvista as pv
+from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
 
-from data import NU, PROCESSED, case_params
+from data import NU, PROCESSED, case_params, surface_loop
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 
+PROFILE_AT, PROFILE_LENGTH = (0.25, 0.50, 0.75, 0.95), 0.1  # Velocity profiles of FluidsBench: x / chord on the upper side, length of the lines in m.
 PAPER_MLP_SCARCE = {"cd_rel_error": 4.54, "cl_rel_error": 0.20, "cd_spearman": 0.25, "cl_spearman": 0.9927}  # Table 21, test set
+
+
+# The score of FluidsBench uses the first four. The last one has equal weights of the surface nodes.
+FIELD_ERRORS = ("velocity_rel_l2_percent", "p_rel_l2_percent", "p_surface_rel_l2_percent", "wall_shear_rel_l2_percent", "wall_shear_equal_rel_l2_percent")
+
+
+def relative_l2(ref, pred, weight=1.0):
+    """Return 100 * sqrt(sum(weight * error^2) / sum(weight * reference^2)). A vector counts with its squared length."""
+    ref, pred = (np.asarray(v, float).reshape(len(v), -1) for v in (ref, pred))
+    return 100 * np.sqrt((weight * ((pred - ref) ** 2).sum(1)).sum() / (weight * (ref ** 2).sum(1)).sum())
+
+
+def velocity_profiles(name, fields):
+    """Return ux / U_inf and uy / U_inf on the 4 profile lines: (4, 1001, 2). None if the file of src/prepare_surface.py does not exist."""
+    path = PROCESSED / "profiles" / f"{name}.npz"
+    if not path.exists():
+        return None
+    d = np.load(path)
+    return np.einsum("nk,nkj->nj", d["weights"], fields[d["nodes"], :2]).reshape(len(PROFILE_AT), -1, 2) / case_params(name)["U"]
+
+
+def profile_r2(ref, pred):
+    """Return R2 of the velocity profiles for each line and each component (4, 2). ref, pred: (cases, 4, 1001, 2), all cases together.
+
+    The score of FluidsBench is the mean of the 8 values, each one limited to 0 to 1.
+    """
+    return 1 - ((pred - ref) ** 2).sum((0, 2)) / ((ref - ref.mean((0, 2), keepdims=True)) ** 2).sum((0, 2))
 
 
 class Surface:
@@ -66,6 +95,48 @@ class Surface:
         normal = self.node_normal()
         tau = self.stress(np.asarray(fields[self.ids, :2], float))
         return self.ids[self.to_sub], np.einsum("nij,nj->ni", tau, normal) / self.q
+
+    def slope_correction(self, x, fields, wall_shear=None):
+        """Return the fields with a new velocity at the first nodes above the surface. x: inputs of the processed nodes.
+
+        So near the surface, nut is almost 0 and the velocity is parallel to the surface: u = tau d / nu + (dp/ds) d^2 / (2 nu),
+        with tau = wall shear stress / density. dp/ds comes from the surface pressure of the fields (mean of 11 nodes).
+        tau is the best fit to the predicted velocity of the nodes with d < 7 um, or it comes from wall_shear (all nodes, unit of wall_shear()).
+        """
+        order = surface_loop(self.sub.points[self.to_sub, :2], self.lines)[:-1]
+        nodes, normal = self.ids[self.to_sub][order], self.node_normal()[order]
+        xy, along = x[nodes, :2].astype(float), np.column_stack([-normal[:, 1], normal[:, 0]])
+        ds = ((np.roll(xy, -1, 0) - np.roll(xy, 1, 0)) * along).sum(1)
+        p = fields[nodes, 2].astype(float)
+        flat = np.abs(ds) > 1e-9  # ds is 0 at a sharp trailing edge.
+        slope = np.where(flat, (np.roll(p, -1) - np.roll(p, 1)) / np.where(flat, ds, 1), 0)
+        slope = np.convolve(np.pad(slope, 5, mode="wrap"), np.ones(11) / 11, "valid")
+        near = np.where((x[:, 4] > 0) & (x[:, 4] < 7e-6))[0]
+        base = cKDTree(xy).query(x[near, :2])[1]
+        d = x[near, 4].astype(float)
+        above = np.abs(((x[near, :2] - xy[base]) * along[base]).sum(1)) < 0.3 * d + 1e-7  # Only the nodes on the normal of their surface node.
+        near, base, d = near[above], base[above], d[above]
+        if wall_shear is None:
+            u = (fields[near, :2] * along[base]).sum(1) - slope[base] * d ** 2 / (2 * NU)
+            tau = NU * np.bincount(base, u * d, len(nodes)) / np.maximum(np.bincount(base, d ** 2, len(nodes)), 1e-30)
+        else:
+            tau = self.q * (wall_shear[nodes] * along).sum(1)
+        first = np.isin(near, self.ids)  # The nodes of the cells that touch the surface. Only these set the wall shear stress.
+        near, base, d = near[first], base[first], d[first]
+        out = np.array(fields)
+        out[near, :2] = ((tau[base] * d + slope[base] * d ** 2 / 2) / NU)[:, None] * along[base]
+        return out
+
+    def fluidsbench_errors(self, ref, pred):
+        """Return the field errors of FluidsBench (relative L2 in %) from the fields ref and pred of the processed nodes, in the order of FIELD_ERRORS.
+
+        Length weights: each surface node counts with half of its two lines.
+        """
+        nodes, w_ref = self.wall_shear(ref)
+        w_pred = self.wall_shear(pred)[1]
+        length = np.bincount(self.lines.ravel(), np.repeat(self.length / 2, 2), len(self.to_sub))
+        return [relative_l2(ref[:, :2], pred[:, :2]), relative_l2(ref[:, 2], pred[:, 2]), relative_l2(ref[nodes, 2], pred[nodes, 2], length),
+                relative_l2(w_ref, w_pred, length), relative_l2(w_ref, w_pred)]
 
     def friction_drag(self, wall_shear):
         """Return CD from the friction. wall_shear: the values of all processed nodes, same unit as in wall_shear()."""

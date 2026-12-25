@@ -28,13 +28,27 @@ def load_ensemble(run_dir, cfg, last):
     return predict, " + ".join(c for _, c in runs)
 
 
-def load_predictor(run_dir, gp_p=False, last=False):
+def load_predictor(run_dir, gp_p=False, last=False, slope=""):
     """Return (predict, checkpoint name, config). predict(name, inputs) gives ux, uy, p, nut of all nodes of one case.
 
     If the run has extra targets, predict(name, inputs, extra=True) gives (the 4 fields, the extra targets of forces.extra_targets).
     gp_p: use p of the Gaussian processes without the correction, only for a run with --gp.
     last: use last.pt (last epoch) in place of best.pt (lowest validation loss).
+    slope: slope correction of the velocity at the first nodes above the surface, see Surface.slope_correction. "fit": wall shear stress from the predicted
+    velocity, "output": from the predicted wall shear stress, only for a run with extra targets.
+    A run with --max-distance predicts only the nodes near the surface. The other nodes come from its outer run, with a smooth change in the outer half of the distance.
     """
+    if slope:
+        from forces import Surface
+        first, checkpoint, cfg = load_predictor(run_dir, gp_p, last)
+        if slope == "output" and not cfg.get("extra_targets"):
+            raise ValueError("the slope correction with the predicted wall shear stress needs a run with --extra-targets")
+
+        def corrected(name, x, extra=False):
+            fields, e = first(name, x, extra=True) if cfg.get("extra_targets") else (first(name, x), None)
+            fields = Surface(name).slope_correction(x, fields, e[:, 1:] if slope == "output" else None)
+            return (fields, e) if extra else fields
+        return corrected, checkpoint, cfg
     cfg = json.loads((run_dir / "config.json").read_text())
     if cfg.get("model") == "mario":
         from mario import load_mario
@@ -44,6 +58,9 @@ def load_predictor(run_dir, gp_p=False, last=False):
     st = load_stats(run_dir / "stats.json")
     scale = cfg.get("scale", "std")
     mean, std = (st["mean_scaled"], st["std_scaled"]) if scale == "uinf" else (st["mean_out"], st["std_out"])
+    if cfg.get("divided_velocity"):
+        mean, std = np.append(st["mean_divided"], mean[2:]), np.append(st["std_divided"], std[2:])
+    outer = load_predictor(run_dir.parent / cfg["outer_run"], last=last)[0] if cfg.get("outer_run") else None
     checkpoint = "best.pt" if (run_dir / "best.pt").exists() and not last else "last.pt"
     model = build_model(cfg, len(st["mean_in"]))
     model.load_state_dict(torch.load(run_dir / checkpoint, map_location="cpu"))
@@ -68,7 +85,12 @@ def load_predictor(run_dir, gp_p=False, last=False):
         fields = fields * target_scale(name, scale)
         if cfg.get("no_slip"):
             fields[:, :2] *= no_slip_factor(x0)
+        if cfg.get("divided_velocity"):
+            fields[:, :2] *= no_slip_factor(x0, cfg["divided_velocity"])
         if cfg.get("wind"):  # The model predicts ux, uy in the wind frame.
             fields[:, :2] = rotate(fields[:, :2], x0, back=True)
+        if outer:
+            w = np.clip(2 - 2 * x0[:, 4:5] / (cfg["max_distance"] * 1e-3), 0, 1)  # 1 up to half of the distance, 0 from the full distance.
+            fields = np.where(w > 0, w * fields, 0) + (1 - w) * outer(name, x0)  # Far from the surface, the values of this network have no meaning.
         return (fields, raw[:, 4:] * st["std_extra"] + st["mean_extra"]) if extra else fields
     return predict, checkpoint, cfg
