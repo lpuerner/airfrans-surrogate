@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from data import case_columns
+from data import NU, case_columns
 
 ACTIVATIONS = {"relu": nn.ReLU, "gelu": nn.GELU, "silu": nn.SiLU, "tanh": nn.Tanh}
 
@@ -87,11 +87,14 @@ class PointwiseMLP(nn.Module):
     at each node. Set gate_scale and gate_shift: they change the normalized input to the normalization of the target.
     rule: column of log10(CD) in the inputs. The model predicts r, and nut / U_inf = r * (CD / typical CD of the training set) ^ n for each case.
     CD sets the momentum thickness of the wake, theta = CD / 2, and thus the level of nut. Set rule_power and rule_shift for the normalized values.
+    nut_log: the model predicts ln(1 + nut / nu) with the mean 0 and the standard deviation 1, as GLOBE (Sharpe 2025). A very high nut then has less weight in the loss.
+    CAUTION: In the training mode, forward returns this logarithm. In the evaluation mode, forward returns the usual normalized nut.
+    Set log_stats (mean and standard deviation of nut / U_inf, then of the logarithm) and u_stats (mean, then standard deviation of the 2 inputs of U_inf).
     second_dropout: part of the hidden values of the second network that is 0 in a training step. Each case gets its own random selection.
     """
 
     def __init__(self, n_in=7, n_out=4, norm="batch", width=64, activation="relu", case_cols=None, second_width=32,
-                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False, residual=False, nut_first=False, gate=None, rule=None, second_dropout=0.0):
+                 fourier_cols=None, fourier_sigma=1.0, correction=None, surface=False, residual=False, nut_first=False, gate=None, rule=None, nut_log=False, second_dropout=0.0):
         super().__init__()
         w, z, act = width, width // 8, ACTIVATIONS[activation]
         self.case_cols = case_cols
@@ -109,6 +112,10 @@ class PointwiseMLP(nn.Module):
         if rule is not None:
             self.register_buffer("rule_power", torch.zeros(()))
             self.register_buffer("rule_shift", torch.zeros(()))
+        self.nut_log = nut_log
+        if nut_log:
+            self.register_buffer("log_stats", torch.tensor([0.0, 1.0, 0.0, 1.0]))
+            self.register_buffer("u_stats", torch.zeros(2, 2))
         if gate is not None:
             self.register_buffer("gate_scale", torch.ones(()))
             self.register_buffer("gate_shift", torch.zeros(()))
@@ -188,9 +195,26 @@ class PointwiseMLP(nn.Module):
         f = torch.exp(self.rule_power * x[:, self.rule])
         return torch.cat([out[:, :3], (f * out[:, 3] + (f - 1) * self.rule_shift)[:, None], out[:, 4:]], 1)
 
+    def speed(self, x):
+        """Return U_inf in m/s of each node from the normalized inputs 2 and 3."""
+        return (x[:, 2:4] * self.u_stats[1] + self.u_stats[0]).norm(dim=1)
+
+    def to_log(self, x, nut):
+        """Return the normalized ln(1 + nut / nu). nut: normalized nut / U_inf."""
+        m, s, log_m, log_s = self.log_stats
+        return (torch.log1p(((nut * s + m) * self.speed(x) / NU).clamp(min=0)) - log_m) / log_s
+
+    def from_log(self, x, log):
+        """Return the normalized nut / U_inf. This is the inverse of to_log."""
+        m, s, log_m, log_s = self.log_stats
+        return (torch.expm1(log * log_s + log_m) * NU / self.speed(x) - m) / s
+
     def forward(self, x, parts=None, cases=1):
         """Return the normalized outputs, see predict_raw for the arguments."""
-        return self.add_nut_rule(x, self.add_panel_p(x, self.predict_raw(x, parts, cases)))
+        out = self.add_nut_rule(x, self.add_panel_p(x, self.predict_raw(x, parts, cases)))
+        if self.nut_log and not self.training:
+            out = torch.cat([out[:, :3], self.from_log(x, out[:, 3])[:, None], out[:, 4:]], 1)
+        return out
 
     def predict_raw(self, x, parts, cases):
         """cases: number of cases in x. Each case has the same number of nodes, and the nodes of one case are together. More than 1 only with case_cols."""
@@ -239,7 +263,7 @@ def build_model(cfg, n_in):
                         correction=7 + cfg.get("log_dist", False) if cfg.get("panel_correction") else None, surface=cfg.get("surface", False),
                         residual=cfg.get("residual", False), nut_first=cfg.get("nut_first", False),
                         gate=9 + cfg.get("log_dist", False) if cfg.get("panel_p") else None,
-                        rule=n_in - (5 if cfg["first_field"].startswith("layer") else 1) if cfg.get("nut_rule") else None, second_dropout=cfg.get("second_dropout", 0.0))
+                        rule=n_in - (5 if cfg["first_field"].startswith("layer") else 1) if cfg.get("nut_rule") else None, nut_log=cfg.get("nut_log", False), second_dropout=cfg.get("second_dropout", 0.0))
 
 
 if __name__ == "__main__":  # Self-check of the second network and of the Fourier features.
@@ -328,4 +352,14 @@ if __name__ == "__main__":  # Self-check of the second network and of the Fourie
         free, k.rule = k(xr), rule
         assert rule == 19 and torch.equal(ruled[:, :3], free[:, :3])
         assert torch.allclose(ruled[:, 3] * s + m, (free[:, 3] * s + m) * 10 ** (1.7 * z * sc), rtol=1e-4, atol=1e-8)
+    # Logarithm of nut: the evaluation mode gives the inverse of to_log, and the values agree with the formula in physical units.
+    k = build_model({**new, "nut_log": True}, 18)
+    k.log_stats.copy_(torch.tensor([m, s, 2.0, 1.5]))
+    k.u_stats.copy_(torch.tensor([[60.0, 0.0], [15.0, 5.0]]))
+    xl, nut = xc[0].double(), torch.rand(20).double() * 1e-3  # nut / U_inf in m.
+    k.double()
+    log, speed = k.to_log(xl, (nut - m) / s), torch.hypot(60 + 15 * xl[:, 2], 5 * xl[:, 3])
+    assert torch.allclose(log * 1.5 + 2, torch.log(1 + nut * speed / NU), rtol=1e-4) and torch.allclose(k.from_log(xl, log), (nut - m) / s, atol=1e-6)
+    a, b = k.train()(xl), k.eval()(xl)
+    assert torch.equal(a[:, :3], b[:, :3]) and torch.allclose(k.from_log(xl, a[:, 3]), b[:, 3])
     print("ok,", sum(p.numel() for p in model.parameters()), "parameters with the second network,", sum(p.numel() for p in f.parameters()), "with Fourier features")

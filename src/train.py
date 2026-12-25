@@ -1,12 +1,13 @@
 """Train the pointwise MLP on the training set. Log the train loss and the val loss for each epoch.
 
-Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--mix-cases] [--residual] [--panel-p] [--nut-first] [--nut-rule 0] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--second-dropout 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
+Usage: python src/train.py --run mlp_test --epochs 20 [--task scarce] [--norm batch] [--width 64] [--activation relu] [--scale std] [--log-dist] [--direction] [--panel] [--boundary-layer] [--body] [--neuralfoil] [--panel-correction] [--extra-targets 0] [--no-total-pressure] [--no-slip] [--mix-cases] [--residual] [--panel-p] [--nut-first] [--nut-rule 0] [--nut-log] [--gp [gp_no_neuralfoil]] [--first-field lift] [--fourier 0] [--shape] [--second] [--weight-decay 0] [--second-weight-decay 0] [--second-dropout 0] [--nodes 32000] [--seed 0] [--out results/runs] [--resume]
 The script uses the GPU if there is one.
 Output: <out>/<run>/ with config.json, stats.json, log.csv, best.pt (lowest val loss), last.pt,
 and checkpoint.pt (to continue a run).
 The tasks reynolds and aoa have no validation set. Then the val loss is nan and the script does not write best.pt.
 The log has the loss of the 4 fields only, also with --extra-targets.
 With --gp, the log also has the loss of the fields and not of the correction, so that it is comparable. The train loss uses the weights of the cases.
+With --nut-log, the train loss uses the logarithm of nut, but the val loss uses nut. Thus the train loss is not comparable with the other runs.
 CAUTION: The losses of runs with a different --scale are not comparable. Compare the metrics of evaluate.py.
 """
 import argparse
@@ -147,6 +148,8 @@ def main():
     ap.add_argument("--nut-first", action="store_true", help="predict nut first, the other outputs read it, only with --second")
     ap.add_argument("--nut-rule", type=float, default=0.0,
                     help="nut = r * U_inf * CD^n, the model predicts r and the corrected CD is an input, value: n (0: no rule; 1.7: fit of the training set), only with --first-field and --scale uinf")
+    ap.add_argument("--nut-log", action="store_true",
+                    help="the target of nut is ln(1 + nut / nu), a very high nut then has less weight in the loss, only with --mix-cases and --scale uinf")
     ap.add_argument("--first-field", default="", choices=["", *FIRST_FIELDS],
                     help="add the corrected CL and CD as inputs (numbers), also the fixed-lift potential flow (lift), also its boundary layer, wake and nut (complete), only with --panel and --second. Run src/first_field.py first")
     ap.add_argument("--surface", action="store_true",
@@ -191,6 +194,8 @@ def main():
         ap.error("--panel-p needs --panel and --scale uinf, and it does not work with --gp and --wind")
     if a.nut_rule and (not a.first_field or a.scale != "uinf" or a.gp):
         ap.error("--nut-rule needs --first-field and --scale uinf, and it does not work with --gp")
+    if a.nut_log and (not a.mix_cases or a.scale != "uinf" or a.nut_rule or a.nut_first or a.wind):
+        ap.error("--nut-log needs --mix-cases and --scale uinf, and it does not work with --nut-rule, --nut-first and --wind")
     if a.no_total_pressure and not a.extra_targets:
         ap.error("--no-total-pressure needs --extra-targets")
 
@@ -203,7 +208,7 @@ def main():
     ckpt = torch.load(out / "checkpoint.pt", map_location=dev) if a.resume and (out / "checkpoint.pt").exists() else None
     if ckpt:
         if {"scale": "std", "log_dist": False, "shape": False, "weight_decay": 0.0, "width": 64, "activation": "relu",
-            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, "mix_cases": False, "residual": False, "panel_p": False, "nut_first": False, "nut_rule": 0.0, "second_dropout": 0.0, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
+            "second": False, "second_weight_decay": 0.0, "direction": False, "fourier": 0.0, "panel": False, "boundary_layer": False, "body": False, "extra_targets": 0.0, "no_total_pressure": False, "neuralfoil": False, "panel_correction": False, "gp": "", "first_field": "", "wind": False, "surface": False, "no_slip": False, "mix_cases": False, "residual": False, "panel_p": False, "nut_first": False, "nut_rule": 0.0, "nut_log": False, "second_dropout": 0.0, **ckpt["config"]} != config:  # Old checkpoints do not have these options.
             ap.error(f"the checkpoint has a different configuration: {ckpt['config']}")
     else:
         (out / "config.json").write_text(json.dumps(config, indent=1))
@@ -266,6 +271,14 @@ def main():
     if a.nut_rule:  # CD^n for the normalized log10(CD), and mean / standard deviation of nut / U_inf.
         model.rule_power.fill_(float(a.nut_rule * np.log(10) * st["std_in"][model.rule]))
         model.rule_shift.fill_(float(st["mean_scaled"][3] / st["std_scaled"][3]))
+    if a.nut_log:  # Replace the normalized nut of the training set by its normalized logarithm.
+        model.log_stats[:2] = torch.tensor([st["mean_scaled"][3], st["std_scaled"][3]])
+        model.u_stats.copy_(torch.from_numpy(np.stack([st["mean_in"][2:4], st["std_in"][2:4]])))
+        log = model.to_log(train[0], train[1][:, 3])
+        mean, std = log.double().mean(), log.double().std()
+        model.log_stats[2:] = torch.stack([mean, std])
+        train[1][:, 3] = (log - mean) / std
+        print(f"ln(1 + nut / nu) of the training set: mean {mean:.3f}, standard deviation {std:.3f}", flush=True)
     # Weight decay acts on the weight matrices only, not on the bias and the batch norm parameters.
     named = list(model.named_parameters())
     groups = [{"params": [q for n, q in named if q.ndim > 1 and not n.startswith("second.")], "weight_decay": a.weight_decay},
